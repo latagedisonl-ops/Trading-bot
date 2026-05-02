@@ -1,0 +1,49 @@
+version: "3.9"
+
+services:
+  # -----------------------------------------------------------------------
+  # Backend – FastAPI trading engine
+  # -----------------------------------------------------------------------
+  backend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.backend
+    container_name: alpha_bot_backend
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data          # persistent SQLite DB + logs
+    ports:
+      - "8000:8000"
+    networks:
+      - alpha_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # -----------------------------------------------------------------------
+  # Frontend – React dashboard via Nginx
+  # -----------------------------------------------------------------------
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.frontend
+    container_name: alpha_bot_frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - alpha_net
+
+networks:
+  alpha_net:
+    driver: bridge
+
+volumes:
+  bot_data:
