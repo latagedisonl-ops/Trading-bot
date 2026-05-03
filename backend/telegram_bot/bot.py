@@ -5,19 +5,27 @@ Sends real-time trading alerts and provides manual override buttons.
 
 Alert types:
   - ⚡ Potential Signal  – SMC/ICT setup detected, not yet confirmed
-  - 🔔 Confirmed Signal  – high-confidence setup, about to execute
+  - 📩 Approval Required – confirmed signal, awaiting Accept/Reject
   - 🚀 Trade Executed    – order has been placed
   - ✅/❌ TP/SL Hit       – trade closed with result
   - 📊 Daily Summary     – sent at 23:55 UTC
 
+Approval workflow:
+  Confirmed signals are NOT executed automatically. The bot dispatches an
+  inline-keyboard prompt with [✅ Accept] / [❌ Reject] buttons; only an
+  Accept callback registers the signal with the entry watcher. Rejected or
+  timed-out signals are discarded.
+
 Commands:
-  /help    – list all available commands
-  /ping    – liveness check (uptime + mode)
-  /live    – broker connectivity status
-  /status  – balance, open trades, daily PnL
-  /trades  – list open trades with close buttons
-  /pause   – pause new trade execution
-  /resume  – resume execution
+  /help         – list all available commands
+  /ping         – liveness check (uptime + mode)
+  /live         – broker connectivity status
+  /status       – balance, open trades, daily PnL
+  /trades       – list open trades with close buttons
+  /pending      – re-show prompts for signals awaiting approval
+  /force_trade  – manual override; execute now ignoring indicators
+  /pause        – pause new trade execution
+  /resume       – resume execution
 """
 
 from __future__ import annotations
@@ -46,13 +54,17 @@ _STATUS_EMOJI = {
 _HELP_TEXT = """
 *Alpha Bot – Commands*
 
-/ping    – liveness check and uptime
-/live    – broker connectivity check
-/status  – account balance, open trades, daily PnL
-/trades  – list open positions with close buttons
-/pause   – stop opening new trades
-/resume  – resume trading
-/help    – show this message
+/ping         – liveness check and uptime
+/live         – broker connectivity check
+/status       – account balance, open trades, daily PnL
+/trades       – list open positions with close buttons
+/pending      – list signals awaiting your Accept/Reject
+/force_trade  – override indicators and execute now
+                  · `/force_trade` → uses most recent pending signal
+                  · `/force_trade EUR_USD` → forces a specific symbol
+/pause        – stop opening new trades
+/resume       – resume trading
+/help         – show this message
 """.strip()
 
 
@@ -173,6 +185,37 @@ class TelegramBot:
             f"Strategy: `{trade.strategy}`"
         )
         await self._send(text)
+
+    async def send_signal_approval(self, signal: Signal, expires_at) -> None:
+        """
+        Interactive middleware – render the trade card with Accept/Reject
+        inline buttons. Execution is gated on the user's callback response.
+        """
+        if not self._bot:
+            return
+        try:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        except ImportError:
+            return
+
+        direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        expires_str = expires_at.strftime("%H:%M UTC")
+        text = (
+            f"📩 *NEW SIGNAL — APPROVAL REQUIRED*\n\n"
+            f"*{signal.symbol}* — {direction}\n"
+            f"Strategy: `{signal.strategy}`\n"
+            f"Pair: `{signal.symbol}`\n"
+            f"Entry: `{_fmt(signal.entry_price)}`\n"
+            f"SL: `{_fmt(signal.suggested_sl)}`\n"
+            f"TP: `{_fmt(signal.suggested_tp)}`\n"
+            f"Confidence: `{signal.confidence:.0%}`\n\n"
+            f"_Reply with the buttons below before {expires_str}._"
+        )
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Accept", callback_data=f"accept:{signal.id}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"reject:{signal.id}"),
+        ]])
+        await self._send(text, reply_markup=keyboard)
 
     async def send_pending_entry(self, signal: Signal, expires_at) -> None:
         if not self._bot:
@@ -318,12 +361,51 @@ class TelegramBot:
             self._engine._running = True
         await update.message.reply_text("▶️ Bot resumed.")
 
+    async def _cmd_pending(self, update, context) -> None:
+        if not self._engine:
+            await update.message.reply_text("Engine not initialised.")
+            return
+        pending = self._engine.get_pending_approvals()
+        if not pending:
+            await update.message.reply_text("No signals awaiting approval.")
+            return
+        for sig_id, p in pending:
+            sig: Signal = p["signal"]
+            await self.send_signal_approval(sig, p["expires_at"])
+
+    async def _cmd_force_trade(self, update, context) -> None:
+        """
+        /force_trade [symbol]
+        Manual override – bypass indicator confirmation and execute now.
+        With no argument, uses the most recent signal awaiting approval.
+        """
+        if not self._engine:
+            await update.message.reply_text("Engine not initialised.")
+            return
+        symbol = context.args[0] if context.args else None
+        await update.message.reply_text(
+            f"⚙️ Forcing trade{f' for {symbol}' if symbol else ''}…"
+        )
+        trade = await self._engine.force_trade(symbol=symbol)
+        if not trade:
+            await update.message.reply_text(
+                "⚠️ No candidate signal to force. "
+                "Generate one first or wait for the next analysis cycle."
+            )
+            return
+        await update.message.reply_markdown(
+            f"🚀 *Force-executed* `{trade.symbol}` {trade.direction} "
+            f"@ `{_fmt(trade.entry_price)}`"
+        )
+
     async def _handle_callback(self, update, context) -> None:
         query = update.callback_query
         await query.answer()
         data = query.data or ""
+
+        # ------- Close an open trade -------
         if data.startswith("close:"):
-            trade_id = data[6:]
+            trade_id = data[len("close:"):]
             if self._engine:
                 trade = await self._engine.manual_close(trade_id)
                 if trade:
@@ -332,6 +414,41 @@ class TelegramBot:
                     )
                     return
             await query.edit_message_text(f"⚠️ Could not close trade {trade_id[:8]}")
+            return
+
+        # ------- Accept a pending signal -------
+        if data.startswith("accept:"):
+            sig_id = data[len("accept:"):]
+            if not self._engine:
+                await query.edit_message_text("⚠️ Engine not initialised.")
+                return
+            signal = await self._engine.accept_signal(sig_id)
+            if not signal:
+                await query.edit_message_text("⚠️ Signal expired or already handled.")
+                return
+            await query.edit_message_text(
+                f"✅ *Accepted* — `{signal.symbol}` {signal.direction}\n"
+                f"Watching for entry @ `{_fmt(signal.entry_price)}`",
+                parse_mode="Markdown",
+            )
+            return
+
+        # ------- Reject a pending signal -------
+        if data.startswith("reject:"):
+            sig_id = data[len("reject:"):]
+            if not self._engine:
+                await query.edit_message_text("⚠️ Engine not initialised.")
+                return
+            signal = await self._engine.reject_signal(sig_id)
+            if not signal:
+                await query.edit_message_text("⚠️ Signal expired or already handled.")
+                return
+            await query.edit_message_text(
+                f"❌ *Rejected* — `{signal.symbol}` {signal.direction}\n"
+                f"No order will be placed.",
+                parse_mode="Markdown",
+            )
+            return
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -345,13 +462,15 @@ class TelegramBot:
         from telegram.ext import Application, CallbackQueryHandler, CommandHandler
 
         self._app = Application.builder().token(self._token).build()
-        self._app.add_handler(CommandHandler("help",   self._cmd_help))
-        self._app.add_handler(CommandHandler("ping",   self._cmd_ping))
-        self._app.add_handler(CommandHandler("live",   self._cmd_live))
-        self._app.add_handler(CommandHandler("status", self._cmd_status))
-        self._app.add_handler(CommandHandler("trades", self._cmd_trades))
-        self._app.add_handler(CommandHandler("pause",  self._cmd_pause))
-        self._app.add_handler(CommandHandler("resume", self._cmd_resume))
+        self._app.add_handler(CommandHandler("help",        self._cmd_help))
+        self._app.add_handler(CommandHandler("ping",        self._cmd_ping))
+        self._app.add_handler(CommandHandler("live",        self._cmd_live))
+        self._app.add_handler(CommandHandler("status",      self._cmd_status))
+        self._app.add_handler(CommandHandler("trades",      self._cmd_trades))
+        self._app.add_handler(CommandHandler("pending",     self._cmd_pending))
+        self._app.add_handler(CommandHandler("force_trade", self._cmd_force_trade))
+        self._app.add_handler(CommandHandler("pause",       self._cmd_pause))
+        self._app.add_handler(CommandHandler("resume",      self._cmd_resume))
         self._app.add_handler(CallbackQueryHandler(self._handle_callback))
 
         log.info("Starting Telegram bot polling")

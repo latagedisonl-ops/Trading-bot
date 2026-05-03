@@ -191,6 +191,54 @@ async def manual_close_trade(trade_id: str):
     return {"status": "closed", "trade_id": trade_id, "pnl": trade.pnl}
 
 
+@router.post("/api/signals/{signal_id}/accept")
+async def accept_signal(signal_id: str):
+    """Approve a signal awaiting Telegram/UI confirmation."""
+    if not _engine:
+        raise HTTPException(503, "Engine not running")
+    signal = await _engine.accept_signal(signal_id)
+    if not signal:
+        raise HTTPException(404, "Signal not pending approval (expired or already handled)")
+    return {"status": "accepted", "signal_id": signal_id, "symbol": signal.symbol}
+
+
+@router.post("/api/signals/{signal_id}/reject")
+async def reject_signal(signal_id: str):
+    """Discard a signal awaiting Telegram/UI confirmation."""
+    if not _engine:
+        raise HTTPException(503, "Engine not running")
+    signal = await _engine.reject_signal(signal_id)
+    if not signal:
+        raise HTTPException(404, "Signal not pending approval (expired or already handled)")
+    return {"status": "rejected", "signal_id": signal_id, "symbol": signal.symbol}
+
+
+class ForceTradeRequest(BaseModel):
+    symbol: Optional[str] = None
+
+
+@router.post("/api/force_trade")
+async def force_trade(payload: Optional[ForceTradeRequest] = None):
+    """
+    Manual override – immediately execute a trade, ignoring indicator
+    confirmation. With no body or symbol the most recent pending-approval
+    signal is used.
+    """
+    if not _engine:
+        raise HTTPException(503, "Engine not running")
+    symbol = payload.symbol if payload else None
+    trade = await _engine.force_trade(symbol=symbol)
+    if not trade:
+        raise HTTPException(404, "No candidate signal to execute")
+    return {
+        "status": "executed",
+        "trade_id": trade.id,
+        "symbol": trade.symbol,
+        "direction": trade.direction,
+        "entry_price": trade.entry_price,
+    }
+
+
 @router.get("/api/signals", response_model=List[SignalOut])
 def get_signals(
     limit: int = 50,
