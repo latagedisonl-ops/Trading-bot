@@ -86,28 +86,54 @@ class SignalEngine:
         # --- Derive entry, SL, TP ---
         current_price = float(ohlcv["close"].iloc[-1])
 
-        # Use nearest OB/FVG as structure level for SL
+        # Ideal entry = nearest unmitigated OB/FVG level so the entry watcher
+        # can trigger the moment price retraces to that structure zone.
+        # Falls back to current price when no structure is available.
+        ideal_entry: float
         structure_level: Optional[float] = None
-        if smc.nearest_ob:
-            structure_level = smc.nearest_ob.bottom if direction == TradeDirection.LONG else smc.nearest_ob.top
-        elif smc.nearest_fvg:
-            structure_level = smc.nearest_fvg.bottom if direction == TradeDirection.LONG else smc.nearest_fvg.top
+
+        if direction == TradeDirection.LONG:
+            if smc.nearest_ob:
+                # For a long: wait for retrace to the OB top (demand zone upper edge)
+                ideal_entry = smc.nearest_ob.top
+                structure_level = smc.nearest_ob.bottom   # SL below OB
+            elif smc.nearest_fvg:
+                ideal_entry = (smc.nearest_fvg.top + smc.nearest_fvg.bottom) / 2
+                structure_level = smc.nearest_fvg.bottom
+            elif ict.ote_zone and ict.ote_zone.in_zone:
+                ideal_entry = (ict.ote_zone.ote_high + ict.ote_zone.ote_low) / 2
+                structure_level = ict.ote_zone.ote_low
+            else:
+                ideal_entry = current_price
+        else:  # SHORT
+            if smc.nearest_ob:
+                # For a short: wait for retrace to the OB bottom (supply zone lower edge)
+                ideal_entry = smc.nearest_ob.bottom
+                structure_level = smc.nearest_ob.top      # SL above OB
+            elif smc.nearest_fvg:
+                ideal_entry = (smc.nearest_fvg.top + smc.nearest_fvg.bottom) / 2
+                structure_level = smc.nearest_fvg.top
+            elif ict.ote_zone and ict.ote_zone.in_zone:
+                ideal_entry = (ict.ote_zone.ote_high + ict.ote_zone.ote_low) / 2
+                structure_level = ict.ote_zone.ote_high
+            else:
+                ideal_entry = current_price
 
         if settings.risk.use_structure_sl:
             sl, tp = self._risk.calc_sl_tp_structure(
-                entry=current_price,
+                entry=ideal_entry,
                 direction=direction,
                 atr=ind.atr,
                 structure_level=structure_level,
             )
         else:
             sl, tp = self._risk.calc_sl_tp_fixed_rr(
-                entry=current_price,
+                entry=ideal_entry,
                 direction=direction,
                 atr=ind.atr,
             )
 
-        rr = self._risk.calc_rr(current_price, sl, tp)
+        rr = self._risk.calc_rr(ideal_entry, sl, tp)
         if rr < settings.risk.default_rr_ratio * 0.75:
             return None     # not worth it
 
@@ -116,6 +142,7 @@ class SignalEngine:
         )
 
         notes = (
+            f"market_price={round(current_price, 6)} | "
             f"SMC: bias={smc.bias} bos={smc.bos} ob={bool(smc.nearest_ob)} fvg={bool(smc.nearest_fvg)} | "
             f"ICT: kz={ict.killzone.name}({ict.killzone.is_active}) sweep={len(ict.liquidity_sweeps)} ote={ict.ote_zone.in_zone if ict.ote_zone else False} | "
             f"IND: rsi={ind.rsi.value}({ind.rsi.signal}) macd={ind.macd.crossover} trend={ind.trend}"
@@ -126,7 +153,7 @@ class SignalEngine:
             asset_class=asset_class,
             direction=direction,
             signal_type=signal_type,
-            entry_price=round(current_price, 6),
+            entry_price=round(ideal_entry, 6),
             suggested_sl=sl,
             suggested_tp=tp,
             strategy=self._strategy_label(smc, ict),

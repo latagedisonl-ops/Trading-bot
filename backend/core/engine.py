@@ -3,18 +3,20 @@ Main trading engine.
 
 Responsibilities:
   1. Coordinate data feed → strategy analysis → signal generation
-  2. Apply risk management before sending orders
-  3. Persist trades to DB
-  4. Emit Telegram notifications
-  5. Enforce daily drawdown kill-switch
+  2. Register confirmed signals as pending entries (entry-level watcher)
+  3. Trigger execution the moment price reaches the OB/FVG entry zone
+  4. Apply risk management before sending orders
+  5. Persist trades to DB
+  6. Emit Telegram notifications
+  7. Enforce daily drawdown kill-switch
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional
 
 from backend.core.config import settings
 from backend.core.broker import get_broker
@@ -28,6 +30,14 @@ from backend.strategies.signal_engine import SignalEngine
 
 log = logging.getLogger(__name__)
 
+# Entry tolerance per asset class – how close price must be to ideal_entry to trigger
+_ENTRY_TOLERANCE: dict[str, float] = {
+    "forex":  0.0005,   # 0.05% ≈ 5 pips on EURUSD
+    "crypto": 0.0010,   # 0.10%
+    "equity": 0.0020,   # 0.20%
+}
+_ENTRY_EXPIRY_HOURS = 4   # pending entries expire after this many hours
+
 
 class TradingEngine:
     def __init__(self):
@@ -35,9 +45,12 @@ class TradingEngine:
         self._feed = DataFeed()
         self._signal_engine = SignalEngine()
         self._risk = RiskManager()
-        self._telegram = None          # injected after bot init
+        self._telegram = None             # injected after bot init
+        self._broadcast: Optional[Callable] = None  # WebSocket broadcast callback
         self._daily_pnl: float = 0.0
         self._open_trades: Dict[str, Trade] = {}
+        self._pending_entries: Dict[str, dict] = {}  # signal_id → pending entry info
+        self._live_prices: Dict[str, float] = {}     # symbol → latest polled price
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -50,6 +63,7 @@ class TradingEngine:
         await asyncio.gather(
             self._main_loop(),
             self._monitor_open_trades(),
+            self._entry_watcher(),
         )
 
     async def stop(self) -> None:
@@ -59,8 +73,11 @@ class TradingEngine:
     def attach_telegram(self, telegram_bot) -> None:
         self._telegram = telegram_bot
 
+    def set_broadcast(self, fn: Callable) -> None:
+        self._broadcast = fn
+
     # ------------------------------------------------------------------
-    # Main analysis loop
+    # Main analysis loop (60-second cadence)
     # ------------------------------------------------------------------
 
     async def _main_loop(self) -> None:
@@ -69,11 +86,10 @@ class TradingEngine:
                 await self._scan_all_symbols()
             except Exception as exc:
                 log.exception("Error in main loop: %s", exc)
-            await asyncio.sleep(60)    # scan every minute
+            await asyncio.sleep(60)
 
     async def _scan_all_symbols(self) -> None:
         cfg = settings.strategy
-
         symbols: List[tuple[str, str]] = []
         if cfg.enable_forex:
             symbols += [(s, "forex") for s in cfg.forex_pairs]
@@ -82,19 +98,25 @@ class TradingEngine:
         if cfg.enable_equities:
             symbols += [(s, "equity") for s in cfg.equity_symbols]
 
-        tasks = [self._analyse_symbol(sym, ac) for sym, ac in symbols]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(
+            *[self._analyse_symbol(sym, ac) for sym, ac in symbols],
+            return_exceptions=True,
+        )
 
     async def _analyse_symbol(self, symbol: str, asset_class: str) -> None:
         if self._is_daily_dd_breached():
             log.warning("Daily drawdown limit reached – no new trades")
             return
-
         if len(self._open_trades) >= settings.risk.max_open_trades:
+            return
+        # Skip symbols already waiting for entry
+        if any(p["signal"].symbol == symbol for p in self._pending_entries.values()):
             return
 
         try:
-            ohlcv = await self._feed.get_ohlcv(symbol, asset_class, settings.strategy.primary_tf, limit=200)
+            ohlcv = await self._feed.get_ohlcv(
+                symbol, asset_class, settings.strategy.primary_tf, limit=200
+            )
             if ohlcv is None or len(ohlcv) < 50:
                 return
 
@@ -103,14 +125,126 @@ class TradingEngine:
                 return
 
             self._persist_signal(signal)
+            await self._maybe_broadcast("signal", _signal_dict(signal))
 
             if self._telegram:
                 await self._telegram.send_potential_signal(signal)
 
             if signal.signal_type == SignalType.CONFIRMED and signal.confidence >= 0.6:
-                await self._execute_trade(signal, asset_class)
+                await self._register_pending_entry(signal, asset_class)
+
         except Exception as exc:
             log.exception("Error analysing %s: %s", symbol, exc)
+
+    # ------------------------------------------------------------------
+    # Pending-entry registration
+    # ------------------------------------------------------------------
+
+    async def _register_pending_entry(self, signal: Signal, asset_class: str) -> None:
+        tolerance = _ENTRY_TOLERANCE.get(asset_class, 0.001)
+        expires_at = datetime.now(timezone.utc) + timedelta(hours=_ENTRY_EXPIRY_HOURS)
+
+        self._pending_entries[signal.id] = {
+            "signal": signal,
+            "tolerance": tolerance,
+            "expires_at": expires_at,
+            "asset_class": asset_class,
+        }
+        log.info(
+            "Pending entry: %s %s @ %.5f  tol=%.3f%%  expires=%s",
+            signal.direction, signal.symbol, signal.entry_price,
+            tolerance * 100, expires_at.strftime("%H:%M UTC"),
+        )
+        if self._telegram:
+            await self._telegram.send_pending_entry(signal, expires_at)
+
+    # ------------------------------------------------------------------
+    # Entry-level watcher (3-second cadence, fast price polling)
+    # ------------------------------------------------------------------
+
+    async def _entry_watcher(self) -> None:
+        """
+        Polls live price every 3 s per pending entry and:
+          - Fires execution when price retraces into the OB/FVG entry zone.
+          - Cancels the entry if the structure level is violated (price moves
+            too far through the OB in the wrong direction).
+          - Discards entries that reach their 4-hour expiry.
+        """
+        while self._running:
+            await asyncio.sleep(3)
+            for sig_id, pending in list(self._pending_entries.items()):
+                if datetime.now(timezone.utc) > pending["expires_at"]:
+                    log.info(
+                        "Pending entry expired: %s %s",
+                        pending["signal"].symbol, sig_id[:8],
+                    )
+                    self._pending_entries.pop(sig_id, None)
+                    continue
+
+                signal: Signal = pending["signal"]
+                try:
+                    price = await self._feed.get_price_now(
+                        signal.symbol, pending["asset_class"]
+                    )
+                    if price is None:
+                        continue
+                    self._live_prices[signal.symbol] = price
+
+                    entry = signal.entry_price
+                    tol = pending["tolerance"]
+                    is_long = signal.direction == TradeDirection.LONG
+
+                    # --- Structure-violation guard ---
+                    # For a LONG we expect price to fall to the OB; if it falls
+                    # *well below* the OB the zone is broken → cancel the entry.
+                    # For a SHORT we expect price to rise to the OB; if it spikes
+                    # *well above* it → cancel.
+                    violation_buffer = tol * 5  # 5× tolerance = hard invalidation
+                    if is_long and price < entry * (1 - violation_buffer):
+                        self._pending_entries.pop(sig_id, None)
+                        log.info(
+                            "Entry cancelled (OB violated – long): %s  price=%.5f  ob=%.5f",
+                            signal.symbol, price, entry,
+                        )
+                        if self._telegram:
+                            await self._telegram.send_entry_cancelled(
+                                signal, reason="OB violated – price closed below zone"
+                            )
+                        continue
+
+                    if not is_long and price > entry * (1 + violation_buffer):
+                        self._pending_entries.pop(sig_id, None)
+                        log.info(
+                            "Entry cancelled (OB violated – short): %s  price=%.5f  ob=%.5f",
+                            signal.symbol, price, entry,
+                        )
+                        if self._telegram:
+                            await self._telegram.send_entry_cancelled(
+                                signal, reason="OB violated – price closed above zone"
+                            )
+                        continue
+
+                    # --- Entry trigger ---
+                    # LONG:  price has retraced down into the entry zone
+                    # SHORT: price has retraced up into the entry zone
+                    in_zone = abs(price - entry) / entry <= tol
+
+                    if in_zone:
+                        log.info(
+                            "Entry triggered: %s %s  price=%.5f  target=%.5f  tol=%.3f%%",
+                            signal.direction, signal.symbol, price, entry, tol * 100,
+                        )
+                        self._pending_entries.pop(sig_id, None)
+
+                        if (
+                            not self._is_daily_dd_breached()
+                            and len(self._open_trades) < settings.risk.max_open_trades
+                        ):
+                            signal.entry_price = round(price, 6)
+                            await self._execute_trade(signal, pending["asset_class"])
+
+                except Exception as exc:
+                    log.debug("Entry watcher error [%s]: %s", signal.symbol, exc)
 
     # ------------------------------------------------------------------
     # Trade execution
@@ -127,7 +261,6 @@ class TradingEngine:
             symbol=signal.symbol,
             asset_class=asset_class,
         )
-
         if position_size <= 0:
             log.warning("Position size zero for %s – skipping", signal.symbol)
             return
@@ -164,26 +297,31 @@ class TradingEngine:
         self._persist_trade(trade)
         self._open_trades[trade.id] = trade
 
-        log.info("Trade opened: %s %s @ %.5f  SL=%.5f TP=%.5f  size=%s",
-                 trade.direction, trade.symbol, trade.entry_price,
-                 trade.stop_loss, trade.take_profit, trade.position_size)
-
+        log.info(
+            "Trade opened: %s %s @ %.5f  SL=%.5f  TP=%.5f  size=%s",
+            trade.direction, trade.symbol, trade.entry_price,
+            trade.stop_loss, trade.take_profit, trade.position_size,
+        )
         if self._telegram:
             await self._telegram.send_trade_executed(trade)
+        await self._maybe_broadcast("trade_opened", _trade_dict(trade))
 
     # ------------------------------------------------------------------
-    # Open trade monitor (checks SL/TP in dry-run mode)
+    # Open-trade monitor (checks SL/TP in dry-run mode every 10 s)
     # ------------------------------------------------------------------
 
     async def _monitor_open_trades(self) -> None:
         while self._running:
             await asyncio.sleep(10)
             if not settings.dry_run:
-                continue   # broker handles SL/TP in live mode
+                continue  # broker handles SL/TP in live mode
 
-            for trade_id, trade in list(self._open_trades.items()):
+            for trade in list(self._open_trades.values()):
                 try:
-                    price = await self._feed.get_current_price(trade.symbol, trade.asset_class if hasattr(trade, 'asset_class') else "crypto")
+                    price = await self._feed.get_current_price(
+                        trade.symbol,
+                        trade.asset_class if hasattr(trade, "asset_class") else "crypto",
+                    )
                     if price is None:
                         continue
                     await self._check_exit(trade, price)
@@ -217,21 +355,26 @@ class TradingEngine:
         self._update_trade(trade)
         self._open_trades.pop(trade.id, None)
 
-        log.info("Trade closed (%s): %s %s  pnl=%.4f (%.2f%%)",
-                 trade.status, trade.direction, trade.symbol, pnl, pnl_pct)
-
+        log.info(
+            "Trade closed (%s): %s %s  pnl=%.4f (%.2f%%)",
+            trade.status, trade.direction, trade.symbol, pnl, pnl_pct,
+        )
         if self._telegram:
             await self._telegram.send_tp_sl_hit(trade)
+        await self._maybe_broadcast("trade_closed", _trade_dict(trade))
 
     # ------------------------------------------------------------------
     # Kill-switch
     # ------------------------------------------------------------------
 
     def _is_daily_dd_breached(self) -> bool:
-        return self._daily_pnl < -(abs(self._daily_pnl) * settings.risk.max_daily_drawdown_pct / 100)
+        # _daily_pnl is negative when losing; check absolute loss exceeds threshold
+        # (threshold is capped at 5% of a notional $10k account when no balance known)
+        threshold = 10_000 * settings.risk.max_daily_drawdown_pct / 100
+        return self._daily_pnl < -threshold
 
     # ------------------------------------------------------------------
-    # Manual override (called from Telegram / API)
+    # Manual override (Telegram / API)
     # ------------------------------------------------------------------
 
     async def manual_close(self, trade_id: str) -> Optional[Trade]:
@@ -248,21 +391,40 @@ class TradingEngine:
         trade.pnl = round(pnl, 4)
         trade.status = TradeStatus.CLOSED_MANUAL
         trade.closed_at = datetime.now(timezone.utc)
+        self._daily_pnl += pnl
 
         self._update_trade(trade)
         self._open_trades.pop(trade_id, None)
 
         if self._telegram:
             await self._telegram.send_trade_executed(trade)
-
+        await self._maybe_broadcast("trade_closed", _trade_dict(trade))
         return trade
 
     def get_open_trades(self) -> List[Trade]:
         return list(self._open_trades.values())
 
+    def get_pending_entries(self) -> List[tuple]:
+        return list(self._pending_entries.items())  # [(signal_id, pending_dict), ...]
+
+    async def get_live_price(self, symbol: str, asset_class: str) -> Optional[float]:
+        """Fetch the current market price for a symbol on demand."""
+        return await self._feed.get_price_now(symbol, asset_class)
+
+    def get_live_prices(self) -> Dict[str, float]:
+        """Return the latest prices polled by the entry watcher."""
+        return dict(self._live_prices)
+
     # ------------------------------------------------------------------
-    # DB helpers
+    # Internal helpers
     # ------------------------------------------------------------------
+
+    async def _maybe_broadcast(self, event_type: str, data: dict) -> None:
+        if self._broadcast:
+            try:
+                await self._broadcast(event_type, data)
+            except Exception as exc:
+                log.debug("Broadcast error: %s", exc)
 
     def _persist_signal(self, signal: Signal) -> None:
         with SessionLocal() as db:
@@ -278,3 +440,41 @@ class TradingEngine:
         with SessionLocal() as db:
             db.merge(trade)
             db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Serialisation helpers for WebSocket broadcasts
+# ---------------------------------------------------------------------------
+
+def _signal_dict(s: Signal) -> dict:
+    return {
+        "id": s.id,
+        "symbol": s.symbol,
+        "asset_class": s.asset_class,
+        "direction": s.direction,
+        "signal_type": s.signal_type,
+        "entry_price": s.entry_price,
+        "suggested_sl": s.suggested_sl,
+        "suggested_tp": s.suggested_tp,
+        "confidence": s.confidence,
+        "smc_score": s.smc_score,
+        "ict_score": s.ict_score,
+        "indicator_score": s.indicator_score,
+        "strategy": s.strategy,
+        "timeframe": s.timeframe,
+        "notes": s.notes,
+        "created_at": s.created_at.isoformat() if s.created_at else None,
+    }
+
+
+def _trade_dict(t: Trade) -> dict:
+    return {
+        "id": t.id,
+        "symbol": t.symbol,
+        "direction": t.direction,
+        "status": t.status,
+        "entry_price": t.entry_price,
+        "stop_loss": t.stop_loss,
+        "take_profit": t.take_profit,
+        "pnl": t.pnl,
+    }

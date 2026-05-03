@@ -174,6 +174,35 @@ class TelegramBot:
         )
         await self._send(text)
 
+    async def send_pending_entry(self, signal: Signal, expires_at) -> None:
+        if not self._bot:
+            return
+        direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        expires_str = expires_at.strftime("%H:%M UTC")
+        text = (
+            f"⏳ *WAITING FOR ENTRY*\n\n"
+            f"*{signal.symbol}* — {direction}\n"
+            f"Strategy: `{signal.strategy}`\n"
+            f"Entry zone: `{_fmt(signal.entry_price)}`\n"
+            f"SL: `{_fmt(signal.suggested_sl)}`  TP: `{_fmt(signal.suggested_tp)}`\n"
+            f"Confidence: `{signal.confidence:.0%}`\n"
+            f"_Triggers when price reaches entry ± 0.1%_\n"
+            f"_Expires at {expires_str}_"
+        )
+        await self._send(text)
+
+    async def send_entry_cancelled(self, signal: Signal, reason: str) -> None:
+        if not self._bot:
+            return
+        direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        text = (
+            f"🚫 *ENTRY CANCELLED*\n\n"
+            f"*{signal.symbol}* — {direction}\n"
+            f"Reason: `{reason}`\n"
+            f"Entry zone was: `{_fmt(signal.entry_price)}`"
+        )
+        await self._send(text)
+
     async def send_daily_summary(self, pnl: float, pnl_pct: float, won: int, lost: int) -> None:
         if not self._bot:
             return

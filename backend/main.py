@@ -24,7 +24,7 @@ load_dotenv()
 
 from backend.core.config import settings
 from backend.core.engine import TradingEngine
-from backend.api.routes import router, set_engine
+from backend.api.routes import router, set_engine, broadcast_event
 from backend.telegram_bot.bot import TelegramBot
 
 # ---------------------------------------------------------------------------
@@ -62,6 +62,7 @@ async def lifespan(_app: FastAPI):
     log.info("=" * 60)
 
     engine.attach_telegram(telegram)
+    engine.set_broadcast(broadcast_event)
     telegram.attach_engine(engine)
     set_engine(engine)
 

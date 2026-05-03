@@ -65,7 +65,7 @@ export default function App() {
           <div className="lg:col-span-2">
             <PnLChart />
           </div>
-          <SignalFeed />
+          <SignalFeed liveData={liveData} />
         </div>
 
         {/* Strategy panel */}

@@ -29,6 +29,7 @@ class BrokerConfig:
     alpaca_paper: bool = os.getenv("ALPACA_PAPER", "true").lower() == "true"
 
 
+
 @dataclass
 class RiskConfig:
     risk_per_trade_pct: float = float(os.getenv("RISK_PER_TRADE_PCT", "1.0"))   # % of balance
