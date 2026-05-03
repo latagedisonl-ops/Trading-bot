@@ -6,13 +6,67 @@ A plain-English, step-by-step guide to go from zero to a running bot.
 
 ## What You Need Before Starting
 
-| Requirement | Minimum | Notes |
+Download and install each dependency before running any commands.
+
+### Core Tools
+
+| Dependency | Version | Download Link | Install Check |
+|---|---|---|---|
+| **Python** | 3.10+ | [python.org/downloads](https://www.python.org/downloads/) | `python3 --version` |
+| **pip** | latest | Bundled with Python | `pip --version` |
+| **Node.js** | 18+ | [nodejs.org/en/download](https://nodejs.org/en/download/) | `node --version` |
+| **npm** | 9+ | Bundled with Node.js | `npm --version` |
+| **Git** | any | [git-scm.com/downloads](https://git-scm.com/downloads) | `git --version` |
+| **Docker Desktop** | latest | [docker.com/products/docker-desktop](https://www.docker.com/products/docker-desktop/) | `docker --version` |
+
+> **Docker Desktop** bundles both Docker Engine and Docker Compose.
+> If you use the Docker shortcut in Step 7, Python and Node.js are **not** required on your machine.
+
+---
+
+### Exchange / Broker Accounts
+
+Sign up for at least **one** broker (you do not need all three):
+
+| Broker | Asset Class | Sign-up Link | Free Tier |
+|---|---|---|---|
+| **OANDA** | Forex | [oanda.com/register](https://www.oanda.com/register/) | Free demo account, no deposit |
+| **Binance** | Crypto | [binance.com/register](https://www.binance.com/en/register) | Testnet available at [testnet.binance.vision](https://testnet.binance.vision) |
+| **Alpaca** | US Equities | [app.alpaca.markets/signup](https://app.alpaca.markets/signup) | Free paper-trading account |
+
+---
+
+### Python Packages (auto-installed in Step 3)
+
+These are installed automatically from `backend/requirements.txt` — no manual action needed:
+
+| Package | Purpose | PyPI Link |
 |---|---|---|
-| Python | 3.10+ | `python3 --version` |
-| Node.js | 18+ | Only for the dashboard |
-| Docker + Compose | any recent | Optional – easiest deploy path |
-| Exchange account | at least one | OANDA / Binance / Alpaca |
-| Telegram account | optional | For trade alerts |
+| `fastapi` | REST API + WebSocket server | [pypi.org/project/fastapi](https://pypi.org/project/fastapi/) |
+| `uvicorn` | ASGI web server | [pypi.org/project/uvicorn](https://pypi.org/project/uvicorn/) |
+| `pandas` | OHLCV data manipulation | [pypi.org/project/pandas](https://pypi.org/project/pandas/) |
+| `numpy` | Numerical calculations | [pypi.org/project/numpy](https://pypi.org/project/numpy/) |
+| `sqlalchemy` | Database ORM | [pypi.org/project/sqlalchemy](https://pypi.org/project/sqlalchemy/) |
+| `httpx` | Async HTTP client (broker APIs) | [pypi.org/project/httpx](https://pypi.org/project/httpx/) |
+| `python-telegram-bot` | Telegram alerts + commands | [pypi.org/project/python-telegram-bot](https://pypi.org/project/python-telegram-bot/) |
+| `ccxt` | Binance / crypto exchange connector | [pypi.org/project/ccxt](https://pypi.org/project/ccxt/) |
+| `python-dotenv` | Loads `.env` config file | [pypi.org/project/python-dotenv](https://pypi.org/project/python-dotenv/) |
+| `apscheduler` | Daily summary scheduler | [pypi.org/project/apscheduler](https://pypi.org/project/APScheduler/) |
+| `pytest` | Test runner | [pypi.org/project/pytest](https://pypi.org/project/pytest/) |
+
+---
+
+### Node / React Packages (auto-installed in Step 6)
+
+Installed automatically via `npm install` — no manual action needed:
+
+| Package | Purpose | npm Link |
+|---|---|---|
+| `react` + `react-dom` | UI framework | [npmjs.com/package/react](https://www.npmjs.com/package/react) |
+| `recharts` | PnL + performance charts | [npmjs.com/package/recharts](https://www.npmjs.com/package/recharts) |
+| `lucide-react` | Icons | [npmjs.com/package/lucide-react](https://www.npmjs.com/package/lucide-react) |
+| `tailwindcss` | Utility CSS (dark theme) | [npmjs.com/package/tailwindcss](https://www.npmjs.com/package/tailwindcss) |
+| `clsx` | Conditional class names | [npmjs.com/package/clsx](https://www.npmjs.com/package/clsx) |
 
 ---
 
