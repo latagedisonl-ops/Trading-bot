@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { TrendingUp, TrendingDown, BarChart3, Zap, DollarSign } from "lucide-react";
 
 import Header from "./components/Header";
@@ -7,33 +7,55 @@ import PnLChart from "./components/PnLChart";
 import TradeTable from "./components/TradeTable";
 import SignalFeed from "./components/SignalFeed";
 import StrategyPanel from "./components/StrategyPanel";
+import ControlPanel from "./components/ControlPanel";
+import ConfigDrawer from "./components/ConfigDrawer";
 import { useLiveData } from "./hooks/useLiveData";
 import { api } from "./utils/api";
 
 export default function App() {
-  const [status, setStatus] = useState(null);
-  const { liveData, connected } = useLiveData();
+  const [status, setStatus]           = useState(null);
+  const [configOpen, setConfigOpen]   = useState(false);
+  const { liveData, connected }       = useLiveData();
 
-  useEffect(() => {
+  const refreshStatus = useCallback(() => {
     api.status().then(setStatus).catch(() => {});
-    const iv = setInterval(() => api.status().then(setStatus).catch(() => {}), 10_000);
-    return () => clearInterval(iv);
   }, []);
 
-  const dailyPnl = liveData?.daily_pnl ?? status?.daily_pnl ?? 0;
+  useEffect(() => {
+    refreshStatus();
+    const iv = setInterval(refreshStatus, 10_000);
+    return () => clearInterval(iv);
+  }, [refreshStatus]);
+
+  const dailyPnl   = liveData?.daily_pnl ?? status?.daily_pnl ?? 0;
   const openTrades = liveData?.open_trades?.length ?? status?.open_trades ?? 0;
-  const balance = status?.balance;
+  const balance    = status?.balance;
 
   return (
     <div className="min-h-screen bg-dark-900">
       <Header connected={connected} dryRun={status?.dry_run} />
 
-      <main className="max-w-screen-2xl mx-auto px-4 py-6 space-y-6">
-        {/* Stat row */}
+      <main className="max-w-screen-2xl mx-auto px-4 py-6 space-y-4">
+
+        {/* Engine control bar */}
+        <ControlPanel
+          status={status}
+          onRefresh={refreshStatus}
+          onOpenConfig={() => setConfigOpen(true)}
+        />
+
+        {/* Stats */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <StatCard
             title="Account Balance"
-            value={balance ? `$${Number(balance).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—"}
+            value={
+              balance
+                ? `$${Number(balance).toLocaleString("en-US", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}`
+                : "—"
+            }
             icon={DollarSign}
             color="text-white"
           />
@@ -49,7 +71,7 @@ export default function App() {
             value={openTrades}
             icon={BarChart3}
             color={openTrades > 0 ? "text-blue-400" : "text-gray-400"}
-            sub={`Max: ${status ? "5" : "—"}`}
+            sub={`Max: ${status?.max_open_trades ?? "—"}`}
           />
           <StatCard
             title="Active Signals"
@@ -68,12 +90,19 @@ export default function App() {
           <SignalFeed />
         </div>
 
-        {/* Strategy panel */}
+        {/* Strategy health */}
         <StrategyPanel status={status} />
 
-        {/* Trades */}
+        {/* Trade history */}
         <TradeTable liveData={liveData} />
       </main>
+
+      {/* Config drawer */}
+      <ConfigDrawer
+        open={configOpen}
+        onClose={() => setConfigOpen(false)}
+        onSaved={refreshStatus}
+      />
     </div>
   );
 }
