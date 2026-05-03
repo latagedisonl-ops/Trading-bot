@@ -4,33 +4,36 @@ Telegram Bot Integration
 Sends real-time trading alerts and provides manual override buttons.
 
 Alert types:
-  - Potential Signal   – SMC/ICT setup detected, not yet confirmed
-  - Trade Executed     – order has been placed
-  - TP/SL Hit          – trade closed with result
-  - Daily Summary      – sent at 23:55 UTC
+  - ⚡ Potential Signal  – SMC/ICT setup detected, not yet confirmed
+  - 🔔 Confirmed Signal  – high-confidence setup, about to execute
+  - 🚀 Trade Executed    – order has been placed
+  - ✅/❌ TP/SL Hit       – trade closed with result
+  - 📊 Daily Summary     – sent at 23:55 UTC
 
 Commands:
-  /status   – current balance, open trades, daily PnL
-  /trades   – list open trades with close buttons
-  /pause    – pause new trade execution
-  /resume   – resume execution
+  /help    – list all available commands
+  /ping    – liveness check (uptime + mode)
+  /live    – broker connectivity status
+  /status  – balance, open trades, daily PnL
+  /trades  – list open trades with close buttons
+  /pause   – pause new trade execution
+  /resume  – resume execution
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from datetime import timedelta
 from typing import Optional
+
+import httpx
 
 from backend.core.config import settings
 from backend.models.trade import Signal, SignalType, Trade, TradeDirection, TradeStatus
 
 log = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# Emoji helpers
-# ---------------------------------------------------------------------------
 
 _DIR_EMOJI = {TradeDirection.LONG: "🟢 LONG", TradeDirection.SHORT: "🔴 SHORT"}
 _STATUS_EMOJI = {
@@ -40,35 +43,51 @@ _STATUS_EMOJI = {
     TradeStatus.OPEN: "📂 OPEN",
 }
 
+_HELP_TEXT = """
+*Alpha Bot – Commands*
 
-def _fmt_price(p: Optional[float], decimals: int = 5) -> str:
-    if p is None:
-        return "—"
-    return f"{p:.{decimals}f}"
+/ping    – liveness check and uptime
+/live    – broker connectivity check
+/status  – account balance, open trades, daily PnL
+/trades  – list open positions with close buttons
+/pause   – stop opening new trades
+/resume  – resume trading
+/help    – show this message
+""".strip()
 
 
-# ---------------------------------------------------------------------------
-# TelegramBot
-# ---------------------------------------------------------------------------
+def _fmt(p: Optional[float], decimals: int = 5) -> str:
+    return "—" if p is None else f"{p:.{decimals}f}"
+
+
+def _fmt_uptime(seconds: float) -> str:
+    td = timedelta(seconds=int(seconds))
+    h, rem = divmod(td.seconds, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if td.days:
+        parts.append(f"{td.days}d")
+    if h:
+        parts.append(f"{h}h")
+    parts.append(f"{m}m {s}s")
+    return " ".join(parts)
+
 
 class TelegramBot:
-    def __init__(self):
+    def __init__(self) -> None:
         self._token = settings.telegram.bot_token
         self._chat_id = settings.telegram.chat_id
         self._paused = False
         self._engine = None
+        self._start_time: float = time.monotonic()
 
         if not self._token:
             log.warning("Telegram token not set – notifications disabled")
 
         try:
-            from telegram import (
-                Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update,
-            )
-            from telegram.ext import (
-                Application, CallbackQueryHandler, CommandHandler,
-                ContextTypes,
-            )
+            from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
+            from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+
             self._bot = Bot(token=self._token) if self._token else None
             self._app = None
             self._tg_available = True
@@ -81,7 +100,7 @@ class TelegramBot:
         self._engine = engine
 
     # ------------------------------------------------------------------
-    # Notifications
+    # Trading notifications
     # ------------------------------------------------------------------
 
     async def send_potential_signal(self, signal: Signal) -> None:
@@ -92,9 +111,8 @@ class TelegramBot:
             f"⚡ *POTENTIAL SIGNAL*\n\n"
             f"*{signal.symbol}* — {direction}\n"
             f"Strategy: `{signal.strategy}`\n"
-            f"Entry: `{_fmt_price(signal.entry_price)}`\n"
-            f"SL: `{_fmt_price(signal.suggested_sl)}`  "
-            f"TP: `{_fmt_price(signal.suggested_tp)}`\n"
+            f"Entry: `{_fmt(signal.entry_price)}`\n"
+            f"SL: `{_fmt(signal.suggested_sl)}`  TP: `{_fmt(signal.suggested_tp)}`\n"
             f"Confidence: `{signal.confidence:.0%}`\n\n"
             f"_SMC:{signal.smc_score:.2f} · ICT:{signal.ict_score:.2f} · IND:{signal.indicator_score:.2f}_"
         )
@@ -108,9 +126,8 @@ class TelegramBot:
             f"🔔 *CONFIRMED SIGNAL*\n\n"
             f"*{signal.symbol}* — {direction}\n"
             f"Strategy: `{signal.strategy}`\n"
-            f"Entry: `{_fmt_price(signal.entry_price)}`\n"
-            f"SL: `{_fmt_price(signal.suggested_sl)}`  "
-            f"TP: `{_fmt_price(signal.suggested_tp)}`\n"
+            f"Entry: `{_fmt(signal.entry_price)}`\n"
+            f"SL: `{_fmt(signal.suggested_sl)}`  TP: `{_fmt(signal.suggested_tp)}`\n"
             f"Confidence: `{signal.confidence:.0%}`"
         )
         await self._send(text)
@@ -124,7 +141,7 @@ class TelegramBot:
             text = (
                 f"🔧 *TRADE CLOSED (Manual)*\n\n"
                 f"*{trade.symbol}*\n"
-                f"Exit: `{_fmt_price(trade.exit_price)}`\n"
+                f"Exit: `{_fmt(trade.exit_price)}`\n"
                 f"PnL: `{pnl_str}`"
             )
             await self._send(text)
@@ -135,14 +152,12 @@ class TelegramBot:
         text = (
             f"🚀 *TRADE EXECUTED*\n\n"
             f"*{trade.symbol}* — {direction}\n"
-            f"Entry: `{_fmt_price(trade.entry_price)}`\n"
-            f"SL: `{_fmt_price(trade.stop_loss)}`  "
-            f"TP: `{_fmt_price(trade.take_profit)}`\n"
+            f"Entry: `{_fmt(trade.entry_price)}`\n"
+            f"SL: `{_fmt(trade.stop_loss)}`  TP: `{_fmt(trade.take_profit)}`\n"
             f"Size: `{trade.position_size}`  Risk: `{trade.risk_pct:.1f}%`  R:R: `{rr}`\n"
             f"Strategy: `{trade.strategy}`"
         )
-        keyboard = self._close_button(trade.id)
-        await self._send(text, reply_markup=keyboard)
+        await self._send(text, reply_markup=self._close_button(trade.id))
 
     async def send_tp_sl_hit(self, trade: Trade) -> None:
         if not self._bot:
@@ -153,8 +168,7 @@ class TelegramBot:
         text = (
             f"{emoji}\n\n"
             f"*{trade.symbol}* — `{trade.direction}`\n"
-            f"Entry: `{_fmt_price(trade.entry_price)}`  "
-            f"Exit: `{_fmt_price(trade.exit_price)}`\n"
+            f"Entry: `{_fmt(trade.entry_price)}`  Exit: `{_fmt(trade.exit_price)}`\n"
             f"PnL: `{pnl_str}` {pnl_pct}\n"
             f"Strategy: `{trade.strategy}`"
         )
@@ -175,6 +189,60 @@ class TelegramBot:
     # Command handlers
     # ------------------------------------------------------------------
 
+    async def _cmd_help(self, update, context) -> None:
+        await update.message.reply_markdown(_HELP_TEXT)
+
+    async def _cmd_ping(self, update, context) -> None:
+        uptime = _fmt_uptime(time.monotonic() - self._start_time)
+        mode = "🟡 PAPER (DRY RUN)" if settings.dry_run else "🔴 LIVE"
+        paused = "⏸ PAUSED" if self._paused else "▶️ RUNNING"
+        text = (
+            f"🏓 *Pong!*\n\n"
+            f"Mode: `{mode}`\n"
+            f"Status: `{paused}`\n"
+            f"Uptime: `{uptime}`"
+        )
+        await update.message.reply_markdown(text)
+
+    async def _cmd_live(self, update, context) -> None:
+        """Check connectivity to each configured broker."""
+        await update.message.reply_text("🔍 Checking broker connections…")
+
+        lines: list[str] = []
+
+        # OANDA
+        if settings.broker.oanda_api_key:
+            ok = await _ping_oanda()
+            env = settings.broker.oanda_env.capitalize()
+            lines.append(f"{'✅' if ok else '❌'} OANDA ({env}): {'connected' if ok else 'unreachable'}")
+        else:
+            lines.append("⚪ OANDA: not configured")
+
+        # Binance
+        if settings.broker.binance_api_key:
+            ok = await _ping_binance(testnet=settings.broker.binance_testnet)
+            net = "Testnet" if settings.broker.binance_testnet else "Live"
+            lines.append(f"{'✅' if ok else '❌'} Binance ({net}): {'connected' if ok else 'unreachable'}")
+        else:
+            # Public Binance ping (used for crypto OHLCV even without credentials)
+            ok = await _ping_binance(testnet=False)
+            lines.append(f"{'✅' if ok else '❌'} Binance public API: {'reachable' if ok else 'unreachable'}")
+
+        # Alpaca
+        if settings.broker.alpaca_api_key:
+            ok = await _ping_alpaca(paper=settings.broker.alpaca_paper)
+            env = "Paper" if settings.broker.alpaca_paper else "Live"
+            lines.append(f"{'✅' if ok else '❌'} Alpaca ({env}): {'connected' if ok else 'unreachable'}")
+        else:
+            lines.append("⚪ Alpaca: not configured")
+
+        # Engine
+        engine_ok = self._engine is not None and self._engine._running
+        lines.append(f"{'✅' if engine_ok else '❌'} Trading engine: {'running' if engine_ok else 'stopped'}")
+
+        text = "*🔌 Broker Connectivity*\n\n" + "\n".join(lines)
+        await update.message.reply_markdown(text)
+
     async def _cmd_status(self, update, context) -> None:
         if not self._engine:
             await update.message.reply_text("Engine not initialised.")
@@ -182,11 +250,13 @@ class TelegramBot:
         open_trades = self._engine.get_open_trades()
         daily_pnl = self._engine._daily_pnl
         paused_str = "⏸ PAUSED" if self._paused else "▶️ RUNNING"
+        uptime = _fmt_uptime(time.monotonic() - self._start_time)
         text = (
             f"📡 *Bot Status*: {paused_str}\n"
             f"Open Trades: `{len(open_trades)}`\n"
             f"Daily PnL: `{daily_pnl:+.4f}`\n"
-            f"Dry Run: `{settings.dry_run}`"
+            f"Dry Run: `{settings.dry_run}`\n"
+            f"Uptime: `{uptime}`"
         )
         await update.message.reply_markdown(text)
 
@@ -202,11 +272,10 @@ class TelegramBot:
         for trade in open_trades:
             text = (
                 f"*{trade.symbol}* {trade.direction}\n"
-                f"Entry: `{_fmt_price(trade.entry_price)}`\n"
-                f"SL: `{_fmt_price(trade.stop_loss)}`  TP: `{_fmt_price(trade.take_profit)}`"
+                f"Entry: `{_fmt(trade.entry_price)}`\n"
+                f"SL: `{_fmt(trade.stop_loss)}`  TP: `{_fmt(trade.take_profit)}`"
             )
-            kb = self._close_button(trade.id)
-            await update.message.reply_markdown(text, reply_markup=kb)
+            await update.message.reply_markdown(text, reply_markup=self._close_button(trade.id))
 
     async def _cmd_pause(self, update, context) -> None:
         self._paused = True
@@ -229,27 +298,30 @@ class TelegramBot:
             if self._engine:
                 trade = await self._engine.manual_close(trade_id)
                 if trade:
-                    await query.edit_message_text(f"✅ Trade {trade_id[:8]} closed. PnL: {trade.pnl:+.4f}")
+                    await query.edit_message_text(
+                        f"✅ Trade {trade_id[:8]} closed. PnL: {trade.pnl:+.4f}"
+                    )
                     return
             await query.edit_message_text(f"⚠️ Could not close trade {trade_id[:8]}")
 
     # ------------------------------------------------------------------
-    # Start polling
+    # Lifecycle
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
         if not self._tg_available or not self._token:
-            log.info("Telegram bot disabled (no token)")
+            log.info("Telegram bot disabled (no token configured)")
             return
 
-        from telegram.ext import (
-            Application, CallbackQueryHandler, CommandHandler,
-        )
+        from telegram.ext import Application, CallbackQueryHandler, CommandHandler
 
         self._app = Application.builder().token(self._token).build()
+        self._app.add_handler(CommandHandler("help",   self._cmd_help))
+        self._app.add_handler(CommandHandler("ping",   self._cmd_ping))
+        self._app.add_handler(CommandHandler("live",   self._cmd_live))
         self._app.add_handler(CommandHandler("status", self._cmd_status))
         self._app.add_handler(CommandHandler("trades", self._cmd_trades))
-        self._app.add_handler(CommandHandler("pause", self._cmd_pause))
+        self._app.add_handler(CommandHandler("pause",  self._cmd_pause))
         self._app.add_handler(CommandHandler("resume", self._cmd_resume))
         self._app.add_handler(CallbackQueryHandler(self._handle_callback))
 
@@ -258,14 +330,26 @@ class TelegramBot:
         await self._app.start()
         await self._app.updater.start_polling(drop_pending_updates=True)
 
+        # Notify owner that the bot just came online
+        mode = "🟡 PAPER (DRY RUN)" if settings.dry_run else "🔴 LIVE TRADING"
+        await self._send(
+            f"🤖 *Alpha Bot online*\n\n"
+            f"Mode: `{mode}`\n"
+            f"Type /help for available commands."
+        )
+
     async def stop(self) -> None:
         if self._app:
+            try:
+                await self._send("🛑 *Alpha Bot going offline.* Bye!")
+            except Exception:
+                pass
             await self._app.updater.stop()
             await self._app.stop()
             await self._app.shutdown()
 
     # ------------------------------------------------------------------
-    # Internal send
+    # Internal helpers
     # ------------------------------------------------------------------
 
     async def _send(self, text: str, reply_markup=None) -> None:
@@ -289,3 +373,60 @@ class TelegramBot:
             )
         except ImportError:
             return None
+
+
+# ---------------------------------------------------------------------------
+# Broker ping helpers (used by /live command)
+# ---------------------------------------------------------------------------
+
+async def _ping_oanda() -> bool:
+    cfg = settings.broker
+    base = (
+        "https://api-fxpractice.oanda.com"
+        if cfg.oanda_env == "practice"
+        else "https://api-fxtrade.oanda.com"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.get(
+                f"{base}/v3/accounts/{cfg.oanda_account_id}/summary",
+                headers={"Authorization": f"Bearer {cfg.oanda_api_key}"},
+            )
+            return r.status_code == 200
+    except Exception:
+        return False
+
+
+async def _ping_binance(testnet: bool = False) -> bool:
+    url = (
+        "https://testnet.binancefuture.com/fapi/v1/ping"
+        if testnet
+        else "https://api.binance.com/api/v3/ping"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.get(url)
+            return r.status_code == 200
+    except Exception:
+        return False
+
+
+async def _ping_alpaca(paper: bool = True) -> bool:
+    cfg = settings.broker
+    base = (
+        "https://paper-api.alpaca.markets"
+        if paper
+        else "https://api.alpaca.markets"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.get(
+                f"{base}/v2/account",
+                headers={
+                    "APCA-API-KEY-ID": cfg.alpaca_api_key,
+                    "APCA-API-SECRET-KEY": cfg.alpaca_secret,
+                },
+            )
+            return r.status_code == 200
+    except Exception:
+        return False
