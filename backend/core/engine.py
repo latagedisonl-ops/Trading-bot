@@ -16,13 +16,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from backend.core.config import settings
 from backend.core.broker import get_broker
 from backend.data.feed import DataFeed
 from backend.models.trade import (
-    DailyPerformance, Signal, SignalType, Trade, TradeDirection,
+    Signal, SignalType, Trade, TradeDirection,
     TradeStatus, SessionLocal, init_db,
 )
 from backend.risk.manager import RiskManager

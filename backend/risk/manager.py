@@ -13,7 +13,6 @@ from __future__ import annotations
 import logging
 from typing import Optional, Tuple
 
-import numpy as np
 
 from backend.core.config import settings
 

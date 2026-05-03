@@ -26,7 +26,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.core.config import settings
-from backend.models.trade import DailyPerformance, Signal, Trade, TradeStatus, get_db
+from backend.models.trade import DailyPerformance, Signal, Trade, get_db
 
 log = logging.getLogger(__name__)
 router = APIRouter()

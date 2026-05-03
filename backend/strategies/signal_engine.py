@@ -19,7 +19,7 @@ from typing import Optional
 
 import pandas as pd
 
-from backend.models.trade import AssetClass, Signal, SignalType, TradeDirection
+from backend.models.trade import Signal, SignalType, TradeDirection
 from backend.risk.manager import RiskManager
 from backend.strategies.ict import analyse_ict
 from backend.strategies.indicators import analyse_indicators

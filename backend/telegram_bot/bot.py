@@ -30,7 +30,6 @@ Commands:
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from datetime import timedelta
@@ -97,8 +96,7 @@ class TelegramBot:
             log.warning("Telegram token not set – notifications disabled")
 
         try:
-            from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
-            from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+            from telegram import Bot
 
             self._bot = Bot(token=self._token) if self._token else None
             self._app = None
@@ -336,7 +334,6 @@ class TelegramBot:
         if not self._engine:
             await update.message.reply_text("Engine not initialised.")
             return
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         open_trades = self._engine.get_open_trades()
         if not open_trades:
             await update.message.reply_text("No open trades.")

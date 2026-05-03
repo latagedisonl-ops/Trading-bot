@@ -82,7 +82,7 @@ jobs:
         run: |
           ruff check backend/ \
             --select E,W,F \
-            --ignore E501,W503,E402
+            --ignore E501,E402
 
   # -----------------------------------------------------------------------
   # 3. Backend – unit tests (pytest)

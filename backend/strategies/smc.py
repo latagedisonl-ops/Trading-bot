@@ -18,7 +18,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-import numpy as np
 import pandas as pd
 
 
@@ -134,8 +133,6 @@ def detect_order_blocks(
     obs: List[OrderBlock] = []
     closes = df["close"].values
     opens = df["open"].values
-    highs = df["high"].values
-    lows = df["low"].values
     n = len(df)
 
     for i in range(lookback, n - 3):
