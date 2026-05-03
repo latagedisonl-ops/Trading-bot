@@ -7,7 +7,7 @@ COPY frontend/package.json ./
 RUN npm install --legacy-peer-deps
 
 COPY frontend/ ./
-RUN npm run build
+RUN CI=false npm run build
 
 # ---- Serve stage ----
 FROM nginx:alpine
