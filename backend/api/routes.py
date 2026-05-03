@@ -2,13 +2,15 @@
 FastAPI routes – REST + WebSocket for the React dashboard.
 
 Endpoints:
-  GET  /api/status          – engine health, balance, daily pnl
-  GET  /api/trades          – all trades (with optional filters)
-  GET  /api/trades/{id}     – single trade
-  POST /api/trades/{id}/close – manual close
-  GET  /api/signals         – recent signals
-  GET  /api/performance     – daily performance records
-  WS   /ws/live             – real-time trade/signal updates
+  GET  /api/status              – engine health, balance, daily pnl
+  GET  /api/trades              – all trades (with optional filters)
+  GET  /api/trades/{id}         – single trade
+  POST /api/trades/{id}/close   – manual close
+  GET  /api/signals             – recent signals
+  GET  /api/signals/{id}        – single signal full detail
+  GET  /api/pending             – signals waiting to hit their entry zone
+  GET  /api/performance         – daily performance records
+  WS   /ws/live                 – real-time trade/signal/pending updates
 """
 
 from __future__ import annotations
@@ -20,21 +22,16 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.core.config import settings
-from backend.models.trade import (
-    DailyPerformance, Signal, Trade, TradeStatus, get_db,
-)
+from backend.models.trade import DailyPerformance, Signal, Trade, TradeStatus, get_db
 
 log = logging.getLogger(__name__)
 router = APIRouter()
 
-# Injected by main.py
 _engine = None
-_broker = None
 
 
 def set_engine(engine):
@@ -62,6 +59,7 @@ class TradeOut(BaseModel):
     pnl: Optional[float]
     pnl_pct: Optional[float]
     strategy: Optional[str]
+    timeframe: Optional[str]
     created_at: datetime
     closed_at: Optional[datetime]
     is_dry_run: bool
@@ -73,6 +71,7 @@ class TradeOut(BaseModel):
 class SignalOut(BaseModel):
     id: str
     symbol: str
+    asset_class: str
     direction: str
     signal_type: str
     entry_price: Optional[float]
@@ -83,11 +82,27 @@ class SignalOut(BaseModel):
     ict_score: Optional[float]
     indicator_score: Optional[float]
     strategy: Optional[str]
+    timeframe: Optional[str]
     notes: Optional[str]
+    acted_on: bool = False
     created_at: datetime
 
     class Config:
         from_attributes = True
+
+
+class PendingEntryOut(BaseModel):
+    signal_id: str
+    symbol: str
+    asset_class: str
+    direction: str
+    entry_price: float
+    suggested_sl: float
+    suggested_tp: float
+    confidence: float
+    strategy: Optional[str]
+    tolerance_pct: float
+    expires_at: str
 
 
 class StatusOut(BaseModel):
@@ -96,6 +111,7 @@ class StatusOut(BaseModel):
     balance: Optional[float]
     daily_pnl: float
     open_trades: int
+    pending_entries: int
     total_signals_today: int
     version: str = "1.0.0"
 
@@ -121,6 +137,7 @@ class PerformanceOut(BaseModel):
 @router.get("/api/status", response_model=StatusOut)
 async def get_status():
     open_count = len(_engine.get_open_trades()) if _engine else 0
+    pending_count = len(_engine.get_pending_entries()) if _engine else 0
     balance = None
     if _engine:
         try:
@@ -136,6 +153,7 @@ async def get_status():
         balance=balance,
         daily_pnl=_engine._daily_pnl if _engine else 0.0,
         open_trades=open_count,
+        pending_entries=pending_count,
         total_signals_today=0,
     )
 
@@ -189,6 +207,38 @@ def get_signals(
     )
 
 
+@router.get("/api/signals/{signal_id}", response_model=SignalOut)
+def get_signal(signal_id: str, db: Session = Depends(get_db)):
+    signal = db.query(Signal).filter(Signal.id == signal_id).first()
+    if not signal:
+        raise HTTPException(404, "Signal not found")
+    return signal
+
+
+@router.get("/api/pending", response_model=List[PendingEntryOut])
+def get_pending_entries():
+    """Live list of confirmed signals waiting to hit their structure entry zone."""
+    if not _engine:
+        return []
+    result = []
+    for sig_id, p in _engine.get_pending_entries():
+        s: Signal = p["signal"]
+        result.append(PendingEntryOut(
+            signal_id=sig_id,
+            symbol=s.symbol,
+            asset_class=p["asset_class"],
+            direction=s.direction,
+            entry_price=s.entry_price,
+            suggested_sl=s.suggested_sl,
+            suggested_tp=s.suggested_tp,
+            confidence=s.confidence or 0.0,
+            strategy=s.strategy,
+            tolerance_pct=round(p["tolerance"] * 100, 3),
+            expires_at=p["expires_at"].isoformat(),
+        ))
+    return result
+
+
 @router.get("/api/performance", response_model=List[PerformanceOut])
 def get_performance(days: int = 30, db: Session = Depends(get_db)):
     return (
@@ -217,18 +267,20 @@ class ConnectionManager:
         self._connections.append(ws)
 
     def disconnect(self, ws: WebSocket):
-        self._connections.remove(ws)
+        self._connections.discard(ws) if hasattr(self._connections, "discard") else \
+            self._connections.remove(ws) if ws in self._connections else None
 
     async def broadcast(self, message: Dict[str, Any]):
         text = json.dumps(message, default=str)
         dead = []
-        for ws in self._connections:
+        for ws in list(self._connections):
             try:
                 await ws.send_text(text)
             except Exception:
                 dead.append(ws)
         for ws in dead:
-            self._connections.remove(ws)
+            if ws in self._connections:
+                self._connections.remove(ws)
 
 
 ws_manager = ConnectionManager()
@@ -239,8 +291,8 @@ async def websocket_live(websocket: WebSocket):
     await ws_manager.connect(websocket)
     try:
         while True:
-            # Send a heartbeat with live trade state every 5 seconds
             open_trades = _engine.get_open_trades() if _engine else []
+            pending = _engine.get_pending_entries() if _engine else []
             payload = {
                 "type": "heartbeat",
                 "timestamp": datetime.utcnow().isoformat(),
@@ -255,6 +307,15 @@ async def websocket_live(websocket: WebSocket):
                     }
                     for t in open_trades
                 ],
+                "pending_entries": [
+                    {
+                        "symbol": p["signal"].symbol,
+                        "direction": p["signal"].direction,
+                        "entry_price": p["signal"].entry_price,
+                        "expires_at": p["expires_at"].isoformat(),
+                    }
+                    for p in pending
+                ],
                 "daily_pnl": _engine._daily_pnl if _engine else 0.0,
             }
             await websocket.send_text(json.dumps(payload, default=str))
@@ -264,5 +325,5 @@ async def websocket_live(websocket: WebSocket):
 
 
 async def broadcast_event(event_type: str, data: Dict[str, Any]):
-    """Called from engine/telegram to push live events to dashboard."""
+    """Called from engine to push live events (signals, trades) to the dashboard."""
     await ws_manager.broadcast({"type": event_type, **data})

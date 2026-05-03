@@ -16,6 +16,8 @@ export const api = {
   trade:       (id)          => request(`/api/trades/${id}`),
   closeTrade:  (id)          => request(`/api/trades/${id}/close`, { method: "POST" }),
   signals:     (params = {}) => request(`/api/signals?${new URLSearchParams(params)}`),
+  signal:      (id)          => request(`/api/signals/${id}`),
+  pending:     ()            => request("/api/pending"),
   performance: (days = 30)   => request(`/api/performance?days=${days}`),
 };
 

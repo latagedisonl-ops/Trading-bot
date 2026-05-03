@@ -28,6 +28,11 @@ class BrokerConfig:
     alpaca_secret: str = os.getenv("ALPACA_SECRET", "")
     alpaca_paper: bool = os.getenv("ALPACA_PAPER", "true").lower() == "true"
 
+    # MEXC (Crypto – alternative to Binance)
+    mexc_api_key: str = os.getenv("MEXC_API_KEY", "")
+    mexc_secret: str = os.getenv("MEXC_SECRET", "")
+    mexc_futures: bool = os.getenv("MEXC_FUTURES", "false").lower() == "true"
+
 
 @dataclass
 class RiskConfig:
