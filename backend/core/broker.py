@@ -304,63 +304,6 @@ class AlpacaBroker(BaseBroker):
 
 
 # ---------------------------------------------------------------------------
-# MEXC broker (Crypto – alternative to Binance)
-# ---------------------------------------------------------------------------
-
-class MEXCBroker(BaseBroker):
-    name = "mexc"
-
-    def __init__(self):
-        try:
-            import ccxt
-        except ImportError:
-            raise RuntimeError("Install ccxt: pip install ccxt")
-
-        cfg = settings.broker
-        options: dict = {}
-        if cfg.mexc_futures:
-            options["defaultType"] = "swap"
-
-        self._exchange = ccxt.mexc({
-            "apiKey": cfg.mexc_api_key,
-            "secret": cfg.mexc_secret,
-            "options": options,
-        })
-
-    async def get_balance(self) -> float:
-        balance = self._exchange.fetch_balance()
-        usdt = balance.get("USDT", {})
-        return float(usdt.get("free", 0))
-
-    async def place_order(
-        self,
-        symbol: str,
-        direction: str,
-        size: float,
-        entry_price: float,
-        stop_loss: float,
-        take_profit: float,
-    ) -> dict:
-        side = "buy" if direction == "long" else "sell"
-        order = self._exchange.create_order(symbol, "market", side, size)
-        sl_side = "sell" if direction == "long" else "buy"
-        self._exchange.create_order(
-            symbol, "stop_market", sl_side, size, None, {"stopPrice": stop_loss}
-        )
-        self._exchange.create_order(
-            symbol, "take_profit_market", sl_side, size, None, {"stopPrice": take_profit}
-        )
-        log.info("[MEXC] Order placed %s %s size=%s", direction, symbol, size)
-        return {"order_id": order["id"], "raw": order}
-
-    async def close_order(self, order_id: str, symbol: str) -> dict:
-        return self._exchange.cancel_order(order_id, symbol)
-
-    async def get_open_positions(self) -> list:
-        return self._exchange.fetch_positions()
-
-
-# ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 
@@ -370,9 +313,6 @@ def get_broker(asset_class: str) -> BaseBroker:
     if asset_class == "forex":
         return OandaBroker()
     if asset_class == "crypto":
-        # Prefer MEXC if credentials are set, fall back to Binance
-        if settings.broker.mexc_api_key:
-            return MEXCBroker()
         return BinanceBroker()
     if asset_class == "equity":
         return AlpacaBroker()

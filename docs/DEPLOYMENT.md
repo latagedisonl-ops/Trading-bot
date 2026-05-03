@@ -220,7 +220,7 @@ heroku ps:scale web=1
 heroku logs --tail
 ```
 
-> Frontend: Deploy to **Vercel** or **Netlify** (free) and set `REACT_APP_API_URL=https://alpha-bot-yourname.herokuapp.com`.
+> Frontend: Build with `npm run build` and serve via Nginx or the included Docker Compose setup. For Heroku, serve the `build/` directory with a static-file server (e.g. `serve -s build`).
 
 ---
 

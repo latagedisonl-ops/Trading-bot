@@ -162,7 +162,13 @@ class TradingEngine:
     # ------------------------------------------------------------------
 
     async def _entry_watcher(self) -> None:
-        """Polls live price every 3 s and fires execution when price reaches the entry zone."""
+        """
+        Polls live price every 3 s per pending entry and:
+          - Fires execution when price retraces into the OB/FVG entry zone.
+          - Cancels the entry if the structure level is violated (price moves
+            too far through the OB in the wrong direction).
+          - Discards entries that reach their 4-hour expiry.
+        """
         while self._running:
             await asyncio.sleep(3)
             for sig_id, pending in list(self._pending_entries.items()):
@@ -184,10 +190,46 @@ class TradingEngine:
 
                     entry = signal.entry_price
                     tol = pending["tolerance"]
+                    is_long = signal.direction == TradeDirection.LONG
 
-                    if abs(price - entry) / entry <= tol:
+                    # --- Structure-violation guard ---
+                    # For a LONG we expect price to fall to the OB; if it falls
+                    # *well below* the OB the zone is broken → cancel the entry.
+                    # For a SHORT we expect price to rise to the OB; if it spikes
+                    # *well above* it → cancel.
+                    violation_buffer = tol * 5  # 5× tolerance = hard invalidation
+                    if is_long and price < entry * (1 - violation_buffer):
+                        self._pending_entries.pop(sig_id, None)
                         log.info(
-                            "Entry triggered: %s %s  price=%.5f  target=%.5f (tol=%.3f%%)",
+                            "Entry cancelled (OB violated – long): %s  price=%.5f  ob=%.5f",
+                            signal.symbol, price, entry,
+                        )
+                        if self._telegram:
+                            await self._telegram.send_entry_cancelled(
+                                signal, reason="OB violated – price closed below zone"
+                            )
+                        continue
+
+                    if not is_long and price > entry * (1 + violation_buffer):
+                        self._pending_entries.pop(sig_id, None)
+                        log.info(
+                            "Entry cancelled (OB violated – short): %s  price=%.5f  ob=%.5f",
+                            signal.symbol, price, entry,
+                        )
+                        if self._telegram:
+                            await self._telegram.send_entry_cancelled(
+                                signal, reason="OB violated – price closed above zone"
+                            )
+                        continue
+
+                    # --- Entry trigger ---
+                    # LONG:  price has retraced down into the entry zone
+                    # SHORT: price has retraced up into the entry zone
+                    in_zone = abs(price - entry) / entry <= tol
+
+                    if in_zone:
+                        log.info(
+                            "Entry triggered: %s %s  price=%.5f  target=%.5f  tol=%.3f%%",
                             signal.direction, signal.symbol, price, entry, tol * 100,
                         )
                         self._pending_entries.pop(sig_id, None)
@@ -196,7 +238,7 @@ class TradingEngine:
                             not self._is_daily_dd_breached()
                             and len(self._open_trades) < settings.risk.max_open_trades
                         ):
-                            signal.entry_price = round(price, 6)  # use actual execution price
+                            signal.entry_price = round(price, 6)
                             await self._execute_trade(signal, pending["asset_class"])
 
                 except Exception as exc:
