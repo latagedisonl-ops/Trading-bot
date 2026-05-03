@@ -1,8 +1,8 @@
-import React, { useEffect, useState, useCallback, useMemo } from "react";
+import React, { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import clsx from "clsx";
 import {
   Zap, CheckCircle, Clock, X, Target,
-  TrendingUp, TrendingDown, Activity,
+  TrendingUp, TrendingDown, Activity, Radio,
 } from "lucide-react";
 import { api } from "../utils/api";
 
@@ -15,6 +15,19 @@ function timeAgo(iso) {
   if (secs < 60)   return `${secs}s ago`;
   if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
   return `${Math.floor(secs / 3600)}h ago`;
+}
+
+function fmtTime(iso) {
+  if (!iso) return "";
+  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function fmtDateTime(iso) {
+  if (!iso) return "";
+  return new Date(iso).toLocaleString([], {
+    month: "short", day: "numeric",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
 }
 
 function distPct(price, entry) {
@@ -72,10 +85,6 @@ function ScoreBar({ label, value, color }) {
   );
 }
 
-/**
- * Visual price ladder showing SL / entry / TP as horizontal lines.
- * currentPrice (live) is shown as a moving white line.
- */
 function PriceLadder({ entry, sl, tp, currentPrice }) {
   const valid = [sl, entry, tp].filter(Boolean);
   if (valid.length < 2) return null;
@@ -91,7 +100,7 @@ function PriceLadder({ entry, sl, tp, currentPrice }) {
   const pct = (p) => `${(((p - min) / range) * 100).toFixed(2)}%`;
 
   return (
-    <div className="relative bg-dark-700 rounded-lg h-28 my-3 overflow-hidden select-none">
+    <div className="relative bg-dark-700 rounded-lg h-32 my-3 overflow-hidden select-none">
       {tp && (
         <LevelLine pos={pct(tp)} label={`TP  ${tp?.toFixed(5)}`} cls="border-profit/70 text-profit" />
       )}
@@ -101,8 +110,8 @@ function PriceLadder({ entry, sl, tp, currentPrice }) {
       {currentPrice && (
         <LevelLine
           pos={pct(currentPrice)}
-          label={`Now  ${currentPrice?.toFixed(5)}`}
-          cls="border-white/50 text-white/60"
+          label={`Live  ${currentPrice?.toFixed(5)}`}
+          cls="border-white/60 text-white/70"
           dashed={false}
         />
       )}
@@ -118,7 +127,7 @@ function LevelLine({ pos, label, cls, dashed = true }) {
     <div
       className={clsx(
         "absolute left-0 right-0 flex items-center",
-        dashed ? "border-t border-dashed" : "border-t",
+        dashed ? "border-t border-dashed" : "border-t-2",
         cls,
       )}
       style={{ bottom: pos }}
@@ -131,20 +140,45 @@ function LevelLine({ pos, label, cls, dashed = true }) {
 }
 
 // ---------------------------------------------------------------------------
-// Signal Detail Modal
+// Signal Detail Modal  (fetches live price on mount, refreshes every 5 s)
 // ---------------------------------------------------------------------------
 
-function SignalModal({ signal, onClose, livePrice }) {
+function SignalModal({ signal, onClose }) {
   const parsed = useMemo(() => parseNotes(signal.notes), [signal.notes]);
   const confirmed = signal.signal_type === "confirmed";
   const DirIcon   = signal.direction === "long" ? TrendingUp : TrendingDown;
   const dirColor  = signal.direction === "long" ? "text-profit" : "text-loss";
 
-  // Use live price from WS if available, fall back to price-at-signal-time
-  const currentPrice = livePrice ?? parsed.marketPrice ?? null;
+  // Start with the price captured at signal-generation time, then fetch live
+  const [livePrice, setLivePrice]   = useState(parsed.marketPrice ?? null);
+  const [priceAge,  setPriceAge]    = useState(null);   // ms since last fetch
+  const [fetching,  setFetching]    = useState(false);
+  const fetchedAt = useRef(null);
 
-  const dist = distPct(currentPrice, signal.entry_price);
-  const nearEntry = dist !== null && Math.abs(dist) < 0.1;  // within 0.1%
+  const fetchPrice = useCallback(async () => {
+    if (fetching) return;
+    setFetching(true);
+    try {
+      const data = await api.livePrice(signal.symbol, signal.asset_class || "crypto");
+      setLivePrice(data.price);
+      fetchedAt.current = Date.now();
+      setPriceAge(0);
+    } catch { /* keep last known price */ }
+    setFetching(false);
+  }, [signal.symbol, signal.asset_class, fetching]);
+
+  useEffect(() => {
+    fetchPrice();
+    const iv = setInterval(fetchPrice, 5000);
+    // age counter (updates every second for the freshness indicator)
+    const ageIv = setInterval(() => {
+      if (fetchedAt.current) setPriceAge(Date.now() - fetchedAt.current);
+    }, 1000);
+    return () => { clearInterval(iv); clearInterval(ageIv); };
+  }, [signal.symbol]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const dist = distPct(livePrice, signal.entry_price);
+  const nearEntry = dist !== null && Math.abs(dist) < 0.1;
 
   return (
     <div
@@ -174,11 +208,15 @@ function SignalModal({ signal, onClose, livePrice }) {
                 {signal.signal_type}
               </span>
             </div>
+
+            {/* Timestamps */}
             <div className="flex items-center gap-2 mt-1 text-xs text-gray-500">
               <Clock size={10} />
-              <span>{timeAgo(signal.created_at)}</span>
-              {signal.timeframe && <><span>·</span><span>{signal.timeframe}</span></>}
-              {signal.asset_class && <><span>·</span><span className="capitalize">{signal.asset_class}</span></>}
+              <span className="tabular-nums">{fmtDateTime(signal.created_at)}</span>
+              <span className="text-gray-700">·</span>
+              <span className="text-gray-600">{timeAgo(signal.created_at)}</span>
+              {signal.timeframe && <><span className="text-gray-700">·</span><span>{signal.timeframe}</span></>}
+              {signal.asset_class && <><span className="text-gray-700">·</span><span className="capitalize">{signal.asset_class}</span></>}
             </div>
           </div>
           <button
@@ -189,19 +227,38 @@ function SignalModal({ signal, onClose, livePrice }) {
           </button>
         </div>
 
-        {/* ── Strategy tag + live badge ── */}
+        {/* ── Live price strip ── */}
         <div className="flex items-center gap-2 mb-3 flex-wrap">
           {signal.strategy && (
             <span className="text-xs bg-blue-900/40 text-blue-300 px-2 py-1 rounded-md font-mono">
               {signal.strategy}
             </span>
           )}
+
+          {livePrice != null ? (
+            <span className={clsx(
+              "flex items-center gap-1 text-xs px-2 py-1 rounded-md font-mono",
+              nearEntry
+                ? "bg-yellow-900/40 text-yellow-300 animate-pulse"
+                : "bg-dark-600 text-gray-300",
+            )}>
+              <Radio size={9} className={fetching ? "animate-ping" : ""} />
+              {livePrice.toFixed(5)}
+              {priceAge != null && (
+                <span className="text-gray-600 ml-1">{Math.round(priceAge / 1000)}s</span>
+              )}
+            </span>
+          ) : (
+            <span className="text-xs text-gray-600 px-2 py-1 animate-pulse">fetching price…</span>
+          )}
+
           {nearEntry && (
             <span className="flex items-center gap-1 text-xs bg-yellow-900/40 text-yellow-300 px-2 py-1 rounded-md animate-pulse">
               <Activity size={10} /> AT ENTRY ZONE
             </span>
           )}
-          {currentPrice && dist !== null && (
+
+          {livePrice != null && dist !== null && (
             <span className={clsx(
               "text-xs px-2 py-1 rounded-md font-mono",
               Math.abs(dist) < 0.1
@@ -220,7 +277,7 @@ function SignalModal({ signal, onClose, livePrice }) {
           entry={signal.entry_price}
           sl={signal.suggested_sl}
           tp={signal.suggested_tp}
-          currentPrice={currentPrice}
+          currentPrice={livePrice}
         />
 
         {/* ── Confidence scores ── */}
@@ -292,7 +349,10 @@ function SignalModal({ signal, onClose, livePrice }) {
 
         {/* ── Footer ── */}
         <p className="text-[10px] text-gray-600 mt-4 text-center">
-          Triggers when live price reaches {signal.entry_price?.toFixed(5)} ± tolerance
+          Triggers when live price reaches {signal.entry_price?.toFixed(5)} ± {
+            signal.asset_class === "forex" ? "0.05%" :
+            signal.asset_class === "crypto" ? "0.10%" : "0.20%"
+          } tolerance
         </p>
       </div>
     </div>
@@ -308,23 +368,43 @@ function PendingRow({ pending }) {
     (new Date(pending.expires_at) - Date.now()) / 60000
   ));
   const dirColor = pending.direction === "long" ? "text-profit" : "text-loss";
+  const urgency  = minsLeft < 30 ? "border-yellow-600/60 bg-yellow-950/30" : "border-yellow-900/40 bg-dark-700/60";
 
   return (
-    <li className="bg-dark-700/60 border border-yellow-900/40 rounded-lg px-3 py-2 text-xs">
+    <li className={clsx("border rounded-lg px-3 py-2 text-xs", urgency)}>
       <div className="flex items-center justify-between">
         <span className="flex items-center gap-1.5">
           <Target size={11} className="text-yellow-400 shrink-0" />
           <span className="font-semibold text-white">{pending.symbol}</span>
           <span className={clsx("font-medium", dirColor)}>{pending.direction?.toUpperCase()}</span>
+          {pending.strategy && (
+            <span className="text-blue-400/70 font-mono text-[10px] truncate max-w-[6rem]">{pending.strategy}</span>
+          )}
         </span>
-        <span className="text-yellow-500/80 flex items-center gap-1 tabular-nums">
+        <span className={clsx(
+          "flex items-center gap-1 tabular-nums",
+          minsLeft < 30 ? "text-yellow-400" : "text-yellow-500/80",
+        )}>
           <Clock size={9} />{minsLeft}m left
         </span>
       </div>
-      <div className="mt-1 font-mono text-gray-400 flex gap-2 flex-wrap">
+
+      <div className="mt-1.5 font-mono text-gray-400 flex gap-3 flex-wrap">
         <span>@ <span className="text-blue-300">{pending.entry_price?.toFixed(5)}</span></span>
+        {pending.suggested_sl && (
+          <span>SL <span className="text-red-400">{pending.suggested_sl?.toFixed(5)}</span></span>
+        )}
+        {pending.suggested_tp && (
+          <span>TP <span className="text-green-400">{pending.suggested_tp?.toFixed(5)}</span></span>
+        )}
+      </div>
+
+      <div className="mt-1 flex gap-3 text-gray-600">
+        {pending.confidence != null && (
+          <span>conf <span className="text-gray-400">{(pending.confidence * 100).toFixed(0)}%</span></span>
+        )}
         {pending.tolerance_pct != null && (
-          <span className="text-gray-600">tol ±{pending.tolerance_pct}%</span>
+          <span>tol <span className="text-gray-500">±{pending.tolerance_pct}%</span></span>
         )}
       </div>
     </li>
@@ -339,8 +419,6 @@ export default function SignalFeed({ liveData }) {
   const [signals,  setSignals]  = useState([]);
   const [pending,  setPending]  = useState([]);
   const [selected, setSelected] = useState(null);
-  // symbol → latest price from WS heartbeat open_trades
-  const [livePrices, setLivePrices] = useState({});
 
   const refresh = useCallback(() => {
     api.signals({ limit: 20 }).then(setSignals).catch(() => {});
@@ -366,20 +444,14 @@ export default function SignalFeed({ liveData }) {
 
     if (liveData.type === "heartbeat") {
       if (liveData.pending_entries) setPending(liveData.pending_entries);
-      // Build a price map from open trades (entry_price as last-known live price proxy)
-      if (liveData.open_trades) {
-        setLivePrices((prev) => {
-          const next = { ...prev };
-          liveData.open_trades.forEach((t) => {
-            if (t.symbol && t.entry_price) next[t.symbol] = t.entry_price;
-          });
-          return next;
-        });
-      }
     }
-  }, [liveData]);
 
-  // Build a Set of symbols currently in pending entries for badge rendering
+    // Refresh signal list when a trade opens so "WAITING" badges update
+    if (liveData.type === "trade_opened") {
+      refresh();
+    }
+  }, [liveData, refresh]);
+
   const pendingSymbols = useMemo(
     () => new Set(pending.map((p) => p.symbol)),
     [pending],
@@ -391,7 +463,6 @@ export default function SignalFeed({ liveData }) {
         <SignalModal
           signal={selected}
           onClose={() => setSelected(null)}
-          livePrice={livePrices[selected.symbol] ?? null}
         />
       )}
 
@@ -404,7 +475,7 @@ export default function SignalFeed({ liveData }) {
               <Target size={11} /> Waiting for Entry ({pending.length})
             </h3>
             <ul className="space-y-1.5">
-              {pending.map((p, i) => <PendingRow key={p.symbol ?? i} pending={p} />)}
+              {pending.map((p, i) => <PendingRow key={p.signal_id ?? p.symbol ?? i} pending={p} />)}
             </ul>
           </div>
         )}
@@ -454,18 +525,27 @@ export default function SignalFeed({ liveData }) {
                         )}
                       </span>
 
-                      {/* Right: timestamp + type */}
-                      <div className="flex items-center gap-1.5 shrink-0 ml-1">
-                        <span className="text-gray-600 flex items-center gap-0.5 tabular-nums">
-                          <Clock size={9} />{timeAgo(s.created_at)}
-                        </span>
-                        <span className={clsx(
-                          "px-1.5 py-0.5 rounded text-[10px]",
-                          confirmed ? "bg-green-900/40 text-green-300" : "bg-yellow-900/40 text-yellow-300",
-                        )}>
-                          {s.signal_type}
-                        </span>
-                      </div>
+                      {/* Right: type badge */}
+                      <span className={clsx(
+                        "px-1.5 py-0.5 rounded text-[10px] shrink-0",
+                        confirmed ? "bg-green-900/40 text-green-300" : "bg-yellow-900/40 text-yellow-300",
+                      )}>
+                        {s.signal_type}
+                      </span>
+                    </div>
+
+                    {/* Timestamp row */}
+                    <div className="flex items-center gap-1.5 mb-1.5 text-gray-600">
+                      <Clock size={9} />
+                      <span
+                        className="tabular-nums"
+                        title={fmtDateTime(s.created_at)}
+                      >
+                        {fmtTime(s.created_at)}
+                      </span>
+                      <span className="text-gray-700">·</span>
+                      <span>{timeAgo(s.created_at)}</span>
+                      {s.timeframe && <><span className="text-gray-700">·</span><span>{s.timeframe}</span></>}
                     </div>
 
                     {/* Prices */}
@@ -483,7 +563,7 @@ export default function SignalFeed({ liveData }) {
                       <span className="ml-auto text-blue-400/70 truncate max-w-[9rem]">{s.strategy}</span>
                     </div>
 
-                    <p className="mt-1.5 text-gray-600 text-[10px]">Tap to view full setup ↗</p>
+                    <p className="mt-1.5 text-gray-600 text-[10px]">Tap for live setup ↗</p>
                   </li>
                 );
               })}

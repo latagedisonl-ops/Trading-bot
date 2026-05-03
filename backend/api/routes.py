@@ -249,6 +249,17 @@ def get_performance(days: int = 30, db: Session = Depends(get_db)):
     )
 
 
+@router.get("/api/price/{symbol}")
+async def get_live_price(symbol: str, asset_class: str = "crypto"):
+    """Return the latest market price for a symbol (used by signal detail modal)."""
+    if not _engine:
+        raise HTTPException(503, "Engine not running")
+    price = await _engine.get_live_price(symbol, asset_class)
+    if price is None:
+        raise HTTPException(404, "Price not available")
+    return {"symbol": symbol, "asset_class": asset_class, "price": price, "timestamp": datetime.utcnow().isoformat()}
+
+
 @router.get("/api/health")
 def health_check():
     return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
@@ -292,6 +303,7 @@ async def websocket_live(websocket: WebSocket):
     try:
         while True:
             open_trades = _engine.get_open_trades() if _engine else []
+            # get_pending_entries() returns [(sig_id, pending_dict), ...]
             pending = _engine.get_pending_entries() if _engine else []
             payload = {
                 "type": "heartbeat",
@@ -309,18 +321,29 @@ async def websocket_live(websocket: WebSocket):
                 ],
                 "pending_entries": [
                     {
+                        "signal_id": sig_id,
                         "symbol": p["signal"].symbol,
+                        "asset_class": p["asset_class"],
                         "direction": p["signal"].direction,
                         "entry_price": p["signal"].entry_price,
+                        "suggested_sl": p["signal"].suggested_sl,
+                        "suggested_tp": p["signal"].suggested_tp,
+                        "confidence": p["signal"].confidence,
+                        "strategy": p["signal"].strategy,
+                        "tolerance_pct": round(p["tolerance"] * 100, 3),
                         "expires_at": p["expires_at"].isoformat(),
                     }
-                    for p in pending
+                    for sig_id, p in pending  # unpack (sig_id, pending_dict) tuples
                 ],
+                "live_prices": _engine.get_live_prices() if _engine else {},
                 "daily_pnl": _engine._daily_pnl if _engine else 0.0,
             }
             await websocket.send_text(json.dumps(payload, default=str))
             await asyncio.sleep(5)
     except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception as exc:
+        log.warning("WebSocket handler error: %s", exc)
         ws_manager.disconnect(websocket)
 
 

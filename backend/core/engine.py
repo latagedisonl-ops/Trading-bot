@@ -50,6 +50,7 @@ class TradingEngine:
         self._daily_pnl: float = 0.0
         self._open_trades: Dict[str, Trade] = {}
         self._pending_entries: Dict[str, dict] = {}  # signal_id → pending entry info
+        self._live_prices: Dict[str, float] = {}     # symbol → latest polled price
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -187,6 +188,7 @@ class TradingEngine:
                     )
                     if price is None:
                         continue
+                    self._live_prices[signal.symbol] = price
 
                     entry = signal.entry_price
                     tol = pending["tolerance"]
@@ -404,6 +406,14 @@ class TradingEngine:
 
     def get_pending_entries(self) -> List[tuple]:
         return list(self._pending_entries.items())  # [(signal_id, pending_dict), ...]
+
+    async def get_live_price(self, symbol: str, asset_class: str) -> Optional[float]:
+        """Fetch the current market price for a symbol on demand."""
+        return await self._feed.get_price_now(symbol, asset_class)
+
+    def get_live_prices(self) -> Dict[str, float]:
+        """Return the latest prices polled by the entry watcher."""
+        return dict(self._live_prices)
 
     # ------------------------------------------------------------------
     # Internal helpers
