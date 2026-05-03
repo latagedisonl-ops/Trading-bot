@@ -2,20 +2,26 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system deps
+# curl is required by the Docker healthcheck; gcc for compiled C extensions in some packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
     gcc \
     && rm -rf /var/lib/apt/lists/*
 
+# Install Python dependencies before copying source (layer cache optimisation)
 COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Copy application source
 COPY backend/ ./backend/
-COPY .env.example ./.env.example
+
+# Persistent storage for SQLite DB, logs, and any generated files
+RUN mkdir -p /app/data
 
 ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONPATH=/app
 
 EXPOSE 8000
 
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

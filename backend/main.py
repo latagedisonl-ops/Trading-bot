@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import sys
+from contextlib import asynccontextmanager
 
 import uvicorn
 from dotenv import load_dotenv
@@ -27,18 +28,63 @@ from backend.api.routes import router, set_engine
 from backend.telegram_bot.bot import TelegramBot
 
 # ---------------------------------------------------------------------------
-# Logging
+# Logging – write to stdout and to the persistent data volume
 # ---------------------------------------------------------------------------
+
+_data_dir = "data"
+os.makedirs(_data_dir, exist_ok=True)
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler("alpha_bot.log", encoding="utf-8"),
+        logging.FileHandler(os.path.join(_data_dir, "alpha_bot.log"), encoding="utf-8"),
     ],
 )
 log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Shared singletons
+# ---------------------------------------------------------------------------
+
+engine = TradingEngine()
+telegram = TelegramBot()
+
+# ---------------------------------------------------------------------------
+# Lifespan (replaces deprecated @app.on_event)
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    log.info("=" * 60)
+    log.info("  Alpha Bot v1.0.0  –  DRY_RUN=%s", settings.dry_run)
+    log.info("=" * 60)
+
+    engine.attach_telegram(telegram)
+    telegram.attach_engine(engine)
+    set_engine(engine)
+
+    tasks = [
+        asyncio.create_task(engine.start(), name="trading_engine"),
+        asyncio.create_task(telegram.start(), name="telegram_bot"),
+    ]
+
+    yield  # application runs here
+
+    log.info("Alpha Bot shutting down…")
+    await engine.stop()
+    await telegram.stop()
+
+    for task in tasks:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    log.info("Alpha Bot shut down cleanly")
+
 
 # ---------------------------------------------------------------------------
 # FastAPI app
@@ -50,11 +96,12 @@ app = FastAPI(
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],    # tighten in production
+    allow_origins=["*"],   # tighten to your domain in production
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -63,38 +110,7 @@ app.add_middleware(
 app.include_router(router)
 
 # ---------------------------------------------------------------------------
-# Startup / shutdown
-# ---------------------------------------------------------------------------
-
-engine = TradingEngine()
-telegram = TelegramBot()
-
-
-@app.on_event("startup")
-async def on_startup():
-    log.info("=" * 60)
-    log.info("  Alpha Bot v1.0.0  –  DRY_RUN=%s", settings.dry_run)
-    log.info("=" * 60)
-
-    engine.attach_telegram(telegram)
-    telegram.attach_engine(engine)
-
-    set_engine(engine)
-
-    # Launch background tasks
-    asyncio.create_task(engine.start(), name="trading_engine")
-    asyncio.create_task(telegram.start(), name="telegram_bot")
-
-
-@app.on_event("shutdown")
-async def on_shutdown():
-    await engine.stop()
-    await telegram.stop()
-    log.info("Alpha Bot shut down cleanly")
-
-
-# ---------------------------------------------------------------------------
-# Dev server entry-point
+# Dev server entry-point  (python -m backend.main)
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":

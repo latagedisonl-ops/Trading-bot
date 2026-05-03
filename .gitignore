@@ -23,7 +23,7 @@ htmlcov/
 *.db
 *.db-journal
 *.log
-data/
+/data/              # top-level runtime data dir (SQLite, logs) – not backend/data/
 
 # Node / React
 frontend/node_modules/
