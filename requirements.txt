@@ -1,0 +1,24 @@
+# Root-level requirements.txt — used by Vercel's Python runtime.
+# Heavy optional packages (ccxt, python-telegram-bot) are excluded to keep
+# the Lambda under 50 MB. Re-add them if you need live broker or Telegram
+# alerts from the serverless layer (the engine itself runs outside Vercel).
+
+# Web framework
+fastapi==0.111.0
+uvicorn[standard]==0.29.0
+python-multipart==0.0.9
+
+# Data & numerics
+pandas==2.2.2
+numpy==1.26.4
+
+# HTTP client
+httpx==0.27.0
+
+# Database
+sqlalchemy==2.0.30
+
+# Config / env
+python-dotenv==1.0.1
+pydantic==2.7.1
+pydantic-settings==2.2.1
