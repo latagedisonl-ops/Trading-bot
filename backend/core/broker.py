@@ -240,7 +240,11 @@ class BinanceBroker(BaseBroker):
     async def _run(self, fn):
         """Execute a synchronous CCXT call in the default thread executor."""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, fn)
+        try:
+            return await loop.run_in_executor(None, fn)
+        except Exception as exc:
+            log.error("[BINANCE] API call failed: %s", exc)
+            raise
 
     async def get_balance(self) -> float:
         balance = await self._run(self._exchange.fetch_balance)
@@ -317,7 +321,13 @@ class AlpacaBroker(BaseBroker):
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(f"{self._base}/v2/account", headers=self._headers)
             r.raise_for_status()
-            return float(r.json()["portfolio_value"])
+            # Use cash (not portfolio_value) so position sizing isn't inflated by unrealised P&L
+            return float(r.json()["cash"])
+
+    async def _is_market_open(self, client: httpx.AsyncClient) -> bool:
+        r = await client.get(f"{self._base}/v2/clock", headers=self._headers)
+        r.raise_for_status()
+        return bool(r.json().get("is_open", False))
 
     async def place_order(
         self,
@@ -329,9 +339,16 @@ class AlpacaBroker(BaseBroker):
         take_profit: float,
     ) -> Dict[str, Any]:
         side = "buy" if direction == "long" else "sell"
+        qty = int(round(size))
+        if qty < 1:
+            raise ValueError(
+                f"Equity order quantity too small: {size:.4f} shares rounds to {qty} "
+                "(minimum 1 for bracket orders)"
+            )
+
         body = {
             "symbol": symbol,
-            "qty": str(int(size)),
+            "qty": str(qty),
             "side": side,
             "type": "market",
             "time_in_force": "day",
@@ -340,10 +357,17 @@ class AlpacaBroker(BaseBroker):
             "take_profit": {"limit_price": str(round(take_profit, 2))},
         }
         async with httpx.AsyncClient(timeout=10) as client:
+            if not await self._is_market_open(client):
+                raise RuntimeError(
+                    f"US equity market is closed – bracket order for {symbol} skipped. "
+                    "Signal will be retried when market reopens."
+                )
             r = await client.post(f"{self._base}/v2/orders", headers=self._headers, json=body)
+            if r.status_code >= 400:
+                log.error("[ALPACA] Order rejected (%s) for %s: %s", r.status_code, symbol, r.text)
             r.raise_for_status()
             data = r.json()
-            log.info("[ALPACA] Order placed %s %s qty=%s id=%s", side, symbol, size, data["id"])
+            log.info("[ALPACA] Order placed %s %s qty=%s id=%s", side, symbol, qty, data["id"])
             return {"order_id": data["id"], "raw": data}
 
     async def close_order(self, order_id: str, symbol: str) -> Dict[str, Any]:

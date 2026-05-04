@@ -57,10 +57,13 @@ _ENTRY_TOLERANCE: dict[str, float] = {
     "crypto": 0.0010,
     "equity": 0.0020,
 }
-_ENTRY_EXPIRY_HOURS    = 4
-_SLIPPAGE_BUFFER_FRAC  = 0.5
-_APPROVAL_TIMEOUT_MIN  = 30
-_SIGNAL_COOLDOWN_SECS  = 300   # 5-minute re-notification cooldown per symbol
+_ENTRY_EXPIRY_HOURS         = 4
+_SLIPPAGE_BUFFER_FRAC       = 0.5
+_APPROVAL_TIMEOUT_MIN       = 30
+_SIGNAL_COOLDOWN_SECS       = 300   # 5-minute re-notification cooldown per symbol
+_EXECUTION_FAIL_COOLDOWN_SECS = 300  # 5-min cooldown after a failed order submission
+_OB_VIOLATION_COOLDOWN_SECS  = 120   # 2-min cooldown after an OB-violation cancellation
+_OB_VIOLATION_BUFFER_MULT    = 2     # violation = entry × (1 ± tol×2); was 5×, reduced to limit false cancels
 
 
 class TradingEngine:
@@ -73,12 +76,15 @@ class TradingEngine:
         self._telegram = None
         self._broadcast: Optional[Callable] = None
         self._daily_pnl: float = 0.0
+        self._last_known_balance: float = 10_000.0   # updated after each get_balance() call
         self._open_trades:     Dict[str, Trade] = {}
         self._pending_entries:   Dict[str, dict] = {}
         self._pending_approvals: Dict[str, dict] = {}
         self._live_prices: Dict[str, float] = {}
         self._last_signal_notified: Dict[str, float] = {}   # symbol → monotonic time
         self._breakeven_applied: Set[str] = set()            # trade_id set
+        self._execution_failed_at: Dict[str, float] = {}    # symbol → monotonic time of last exec failure
+        self._ob_violated_at: Dict[str, float] = {}         # symbol → monotonic time of last OB violation
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -141,6 +147,12 @@ class TradingEngine:
         if any(p["signal"].symbol == symbol for p in self._pending_entries.values()):
             return
         if any(p["signal"].symbol == symbol for p in self._pending_approvals.values()):
+            return
+
+        now_mono = time.monotonic()
+        if now_mono - self._execution_failed_at.get(symbol, 0.0) < _EXECUTION_FAIL_COOLDOWN_SECS:
+            return
+        if now_mono - self._ob_violated_at.get(symbol, 0.0) < _OB_VIOLATION_COOLDOWN_SECS:
             return
 
         try:
@@ -252,6 +264,32 @@ class TradingEngine:
 
     async def _register_pending_entry(self, signal: Signal, asset_class: str) -> None:
         tolerance = _ENTRY_TOLERANCE.get(asset_class, 0.001)
+
+        # Pre-flight OB violation check – use cached live price if available, else fetch fresh
+        current_price = self._live_prices.get(signal.symbol)
+        if current_price is None:
+            try:
+                current_price = await self._feed.get_price_now(signal.symbol, asset_class)
+            except Exception:
+                current_price = None
+
+        if current_price is not None:
+            violation_buffer = tolerance * _OB_VIOLATION_BUFFER_MULT
+            is_long = signal.direction == TradeDirection.LONG
+            long_violated  = is_long     and current_price < signal.entry_price * (1 - violation_buffer)
+            short_violated = not is_long and current_price > signal.entry_price * (1 + violation_buffer)
+            if long_violated or short_violated:
+                log.info(
+                    "Skipping pending entry – OB already violated: %s  price=%.5f  entry=%.5f",
+                    signal.symbol, current_price, signal.entry_price,
+                )
+                self._ob_violated_at[signal.symbol] = time.monotonic()
+                if self._telegram:
+                    await self._telegram.send_entry_cancelled(
+                        signal, reason="OB violated – price already outside zone at registration"
+                    )
+                return
+
         expires_at = datetime.now(timezone.utc) + timedelta(hours=_ENTRY_EXPIRY_HOURS)
 
         self._pending_entries[signal.id] = {
@@ -306,9 +344,10 @@ class TradingEngine:
                     pending["last_price"] = price
 
                     # Structure-violation guard
-                    violation_buffer = tol * 5
+                    violation_buffer = tol * _OB_VIOLATION_BUFFER_MULT
                     if is_long and price < entry * (1 - violation_buffer):
                         self._pending_entries.pop(sig_id, None)
+                        self._ob_violated_at[signal.symbol] = time.monotonic()
                         log.info("Entry cancelled (OB violated – long): %s  price=%.5f", signal.symbol, price)
                         if self._telegram:
                             await self._telegram.send_entry_cancelled(
@@ -318,6 +357,7 @@ class TradingEngine:
 
                     if not is_long and price > entry * (1 + violation_buffer):
                         self._pending_entries.pop(sig_id, None)
+                        self._ob_violated_at[signal.symbol] = time.monotonic()
                         log.info("Entry cancelled (OB violated – short): %s  price=%.5f", signal.symbol, price)
                         if self._telegram:
                             await self._telegram.send_entry_cancelled(
@@ -354,8 +394,9 @@ class TradingEngine:
                             signal.entry_price = round(price, 6)
                             trade = await self._execute_trade(signal, pending["asset_class"])
                             if trade is None:
-                                # Execution failed – already notified inside _execute_trade
-                                pass
+                                # Execution failed – apply cooldown so main loop won't re-generate
+                                # the same signal until the problem can be resolved
+                                self._execution_failed_at[signal.symbol] = time.monotonic()
 
                 except Exception as exc:
                     # Elevated to ERROR so it appears in production logs
@@ -373,6 +414,7 @@ class TradingEngine:
         broker = get_broker(asset_class)
         try:
             balance = await broker.get_balance()
+            self._last_known_balance = balance
         except Exception as exc:
             log.error("Broker get_balance failed for %s: %s", signal.symbol, exc)
             if self._telegram:
@@ -546,7 +588,7 @@ class TradingEngine:
     # ------------------------------------------------------------------
 
     def _is_daily_dd_breached(self) -> bool:
-        threshold = 10_000 * settings.risk.max_daily_drawdown_pct / 100
+        threshold = self._last_known_balance * settings.risk.max_daily_drawdown_pct / 100
         return self._daily_pnl < -threshold
 
     # ------------------------------------------------------------------
