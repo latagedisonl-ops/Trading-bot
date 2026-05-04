@@ -51,19 +51,87 @@ log = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-# Entry tolerance per asset class – how close price must be to ideal_entry
+# Entry tolerance per asset class – used only for entry-trigger slippage calc.
+# OB violation thresholds are now driven by ZoneBufferConfig (config.py).
 _ENTRY_TOLERANCE: dict[str, float] = {
-    "forex":  0.0005,   # ≈ 5 pips on EURUSD
-    "crypto": 0.0010,
-    "equity": 0.0020,
+    "forex":     0.0003,
+    "crypto":    0.0020,
+    "equity":    0.0030,
+    "commodity": 0.0015,
+    "index":     0.0020,
 }
-_ENTRY_EXPIRY_HOURS         = 4
-_SLIPPAGE_BUFFER_FRAC       = 0.5
-_APPROVAL_TIMEOUT_MIN       = 30
-_SIGNAL_COOLDOWN_SECS       = 300   # 5-minute re-notification cooldown per symbol
-_EXECUTION_FAIL_COOLDOWN_SECS = 300  # 5-min cooldown after a failed order submission
-_OB_VIOLATION_COOLDOWN_SECS  = 120   # 2-min cooldown after an OB-violation cancellation
-_OB_VIOLATION_BUFFER_MULT    = 2     # violation = entry × (1 ± tol×2); was 5×, reduced to limit false cancels
+_ENTRY_EXPIRY_HOURS           = 4
+_SLIPPAGE_BUFFER_FRAC         = 0.5
+_APPROVAL_TIMEOUT_MIN         = 30
+_SIGNAL_COOLDOWN_SECS         = 300   # 5-min re-notification cooldown per symbol
+_EXECUTION_FAIL_COOLDOWN_SECS = 300   # 5-min cooldown after failed order
+_OB_VIOLATION_COOLDOWN_SECS   = 120   # 2-min cooldown after OB-violation cancel
+# Watching violation = zone_buffer × this multiplier (tighter than registration cap)
+_OB_WATCH_BUFFER_MULT         = 3
+
+
+# ---------------------------------------------------------------------------
+# Universal Zone-Buffer helpers
+# ---------------------------------------------------------------------------
+
+def _get_zone_buffer_pct(asset_class: str, symbol: str) -> float:
+    """Return the buffer fraction for this asset, with per-symbol override support."""
+    cfg = settings.zone_buffer
+    key = symbol.replace("/", "_").upper()
+    if key in cfg.symbol_overrides:
+        return cfg.symbol_overrides[key]
+    return {
+        "forex":     cfg.forex_pct,
+        "crypto":    cfg.crypto_pct,
+        "equity":    cfg.equity_pct,
+        "commodity": cfg.commodity_pct,
+        "index":     cfg.index_pct,
+    }.get(asset_class, cfg.forex_pct)
+
+
+def _check_ob_violated(
+    price: float,
+    entry: float,
+    is_long: bool,
+    asset_class: str,
+    symbol: str,
+    registration: bool = False,
+) -> tuple[bool, float, float]:
+    """
+    Returns (violated, slippage_abs, slippage_pct).
+
+    ICT/SMC directional rules
+    ─────────────────────────
+    LONG  (OB = support):    violated when price crashes FAR BELOW zone.
+    SHORT (OB = resistance): violated when price surges FAR ABOVE zone.
+
+    The "better price" corollary is automatic:
+      • LONG  with price slightly BELOW entry  = cheaper buy   → still OK
+      • SHORT with price slightly ABOVE entry  = higher sell   → still OK
+
+    Threshold selection
+    ───────────────────
+    registration=True  → hard cap (max_slippage_pct, e.g. 0.5 %).
+        Prevents false cancellations caused by H1-candle latency, spread, or
+        the brief gap between signal analysis and registration.
+    registration=False → zone_buffer × _OB_WATCH_BUFFER_MULT (e.g. 3×).
+        Tighter ongoing guard used by the entry-watcher every 3 seconds.
+    """
+    buf_pct = _get_zone_buffer_pct(asset_class, symbol)
+    if registration:
+        threshold_pct = settings.zone_buffer.max_slippage_pct
+    else:
+        threshold_pct = buf_pct * _OB_WATCH_BUFFER_MULT
+
+    slippage_abs = price - entry                          # +ve = above entry
+    slippage_pct = abs(slippage_abs / entry) * 100
+
+    if is_long:
+        violated = price < entry * (1.0 - threshold_pct)
+    else:
+        violated = price > entry * (1.0 + threshold_pct)
+
+    return violated, slippage_abs, slippage_pct
 
 
 class TradingEngine:
@@ -185,10 +253,12 @@ class TradingEngine:
             await self._maybe_broadcast("signal", _signal_dict(signal))
 
             if signal.confidence >= _AUTO_ENTRY_THRESHOLD:
-                # CONFIRMED → auto pending entry, no approval needed
-                if self._telegram:
+                # CONFIRMED → auto pending entry, no approval needed.
+                # Register first; only notify if the entry wasn't immediately
+                # killed by the OB-violation preflight check.
+                registered = await self._register_pending_entry(signal, asset_class)
+                if registered and self._telegram:
                     await self._telegram.send_auto_entry(signal)
-                await self._register_pending_entry(signal, asset_class)
 
             elif signal.confidence >= _APPROVAL_THRESHOLD:
                 # High potential → request Telegram approval
@@ -262,10 +332,21 @@ class TradingEngine:
     # Pending-entry registration
     # ------------------------------------------------------------------
 
-    async def _register_pending_entry(self, signal: Signal, asset_class: str) -> None:
-        tolerance = _ENTRY_TOLERANCE.get(asset_class, 0.001)
+    async def _register_pending_entry(self, signal: Signal, asset_class: str) -> bool:
+        """
+        Validate the signal zone and add to the pending-entry watch-list.
+        Returns True if registered, False if the OB is already violated.
 
-        # Pre-flight OB violation check – use cached live price if available, else fetch fresh
+        Registration uses the lenient hard-cap threshold so that normal
+        H1-candle latency, spread, and minor price drift never cause a
+        false cancellation.  The entry-watcher then applies the tighter
+        ongoing check every 3 seconds.
+        """
+        tolerance  = _ENTRY_TOLERANCE.get(asset_class, 0.0003)
+        is_long    = signal.direction == TradeDirection.LONG
+        buf_pct    = _get_zone_buffer_pct(asset_class, signal.symbol)
+
+        # Prefer cached live price to avoid an extra API round-trip
         current_price = self._live_prices.get(signal.symbol)
         if current_price is None:
             try:
@@ -274,37 +355,45 @@ class TradingEngine:
                 current_price = None
 
         if current_price is not None:
-            violation_buffer = tolerance * _OB_VIOLATION_BUFFER_MULT
-            is_long = signal.direction == TradeDirection.LONG
-            long_violated  = is_long     and current_price < signal.entry_price * (1 - violation_buffer)
-            short_violated = not is_long and current_price > signal.entry_price * (1 + violation_buffer)
-            if long_violated or short_violated:
+            violated, slip_abs, slip_pct = _check_ob_violated(
+                current_price, signal.entry_price, is_long,
+                asset_class, signal.symbol,
+                registration=True,          # lenient hard-cap threshold
+            )
+            if violated:
+                direction_word = "below" if is_long else "above"
                 log.info(
-                    "Skipping pending entry – OB already violated: %s  price=%.5f  entry=%.5f",
-                    signal.symbol, current_price, signal.entry_price,
+                    "Skipping pending entry – OB violated at registration: "
+                    "%s  price=%.5f  entry=%.5f  slippage=%.2f%%",
+                    signal.symbol, current_price, signal.entry_price, slip_pct,
                 )
                 self._ob_violated_at[signal.symbol] = time.monotonic()
                 if self._telegram:
                     await self._telegram.send_entry_cancelled(
-                        signal, reason="OB violated – price already outside zone at registration"
+                        signal,
+                        reason=f"OB violated – price already outside zone at registration",
+                        current_price=current_price,
+                        slippage_pct=slip_pct,
                     )
-                return
+                return False
 
         expires_at = datetime.now(timezone.utc) + timedelta(hours=_ENTRY_EXPIRY_HOURS)
 
         self._pending_entries[signal.id] = {
-            "signal": signal,
-            "tolerance": tolerance,
-            "expires_at": expires_at,
+            "signal":      signal,
+            "tolerance":   tolerance,
+            "buf_pct":     buf_pct,
+            "expires_at":  expires_at,
             "asset_class": asset_class,
         }
         log.info(
-            "Pending entry: %s %s @ %.5f  tol=%.3f%%  expires=%s",
+            "Pending entry: %s %s @ %.5f  buf=%.4f%%  expires=%s",
             signal.direction, signal.symbol, signal.entry_price,
-            tolerance * 100, expires_at.strftime("%H:%M UTC"),
+            buf_pct * 100, expires_at.strftime("%H:%M UTC"),
         )
         if self._telegram:
-            await self._telegram.send_pending_entry(signal, expires_at, tolerance)
+            await self._telegram.send_pending_entry(signal, expires_at, buf_pct)
+        return True
 
     # ------------------------------------------------------------------
     # Entry-level watcher (3-second cadence)
@@ -337,35 +426,40 @@ class TradingEngine:
                         continue
                     self._live_prices[signal.symbol] = price
 
-                    entry = signal.entry_price
-                    tol   = pending["tolerance"]
+                    entry   = signal.entry_price
+                    tol     = pending["tolerance"]
                     is_long = signal.direction == TradeDirection.LONG
                     last_price = pending.get("last_price")
                     pending["last_price"] = price
 
-                    # Structure-violation guard
-                    violation_buffer = tol * _OB_VIOLATION_BUFFER_MULT
-                    if is_long and price < entry * (1 - violation_buffer):
+                    # ── Structure-violation guard (tighter than registration) ──
+                    violated, slip_abs, slip_pct = _check_ob_violated(
+                        price, entry, is_long,
+                        pending["asset_class"], signal.symbol,
+                        registration=False,     # zone_buffer × _OB_WATCH_BUFFER_MULT
+                    )
+                    if violated:
                         self._pending_entries.pop(sig_id, None)
                         self._ob_violated_at[signal.symbol] = time.monotonic()
-                        log.info("Entry cancelled (OB violated – long): %s  price=%.5f", signal.symbol, price)
+                        direction_word = "below" if is_long else "above"
+                        log.info(
+                            "Entry cancelled (OB violated – %s): %s  price=%.5f  entry=%.5f  slip=%.2f%%",
+                            "long" if is_long else "short", signal.symbol,
+                            price, entry, slip_pct,
+                        )
                         if self._telegram:
+                            reason = (
+                                "OB violated – price closed below zone"
+                                if is_long else
+                                "OB violated – price closed above zone"
+                            )
                             await self._telegram.send_entry_cancelled(
-                                signal, reason="OB violated – price closed below zone"
+                                signal, reason=reason,
+                                current_price=price, slippage_pct=slip_pct,
                             )
                         continue
 
-                    if not is_long and price > entry * (1 + violation_buffer):
-                        self._pending_entries.pop(sig_id, None)
-                        self._ob_violated_at[signal.symbol] = time.monotonic()
-                        log.info("Entry cancelled (OB violated – short): %s  price=%.5f", signal.symbol, price)
-                        if self._telegram:
-                            await self._telegram.send_entry_cancelled(
-                                signal, reason="OB violated – price closed above zone"
-                            )
-                        continue
-
-                    # Entry trigger with slippage buffer
+                    # ── Entry trigger with slippage buffer ────────────────────
                     slippage = tol * _SLIPPAGE_BUFFER_FRAC
                     if is_long:
                         threshold = entry * (1 + slippage)
