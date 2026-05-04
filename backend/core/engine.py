@@ -586,6 +586,7 @@ class TradingEngine:
         with SessionLocal() as db:
             db.add(signal)
             db.commit()
+            db.expunge(signal)
 
     def _persist_trade(self, trade: Trade) -> None:
         with SessionLocal() as db:

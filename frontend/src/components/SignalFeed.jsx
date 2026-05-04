@@ -150,13 +150,15 @@ function SignalModal({ signal, onClose }) {
   const dirColor  = signal.direction === "long" ? "text-profit" : "text-loss";
 
   // Start with the price captured at signal-generation time, then fetch live
-  const [livePrice, setLivePrice]   = useState(parsed.marketPrice ?? null);
-  const [priceAge,  setPriceAge]    = useState(null);   // ms since last fetch
-  const [fetching,  setFetching]    = useState(false);
-  const fetchedAt = useRef(null);
+  const [livePrice, setLivePrice] = useState(parsed.marketPrice ?? null);
+  const [priceAge,  setPriceAge]  = useState(null);   // ms since last fetch
+  const [fetching,  setFetching]  = useState(false);
+  const fetchedAt   = useRef(null);
+  const fetchingRef = useRef(false); // ref guard prevents overlapping fetches
 
   const fetchPrice = useCallback(async () => {
-    if (fetching) return;
+    if (fetchingRef.current) return;
+    fetchingRef.current = true;
     setFetching(true);
     try {
       const data = await api.livePrice(signal.symbol, signal.asset_class || "crypto");
@@ -164,8 +166,9 @@ function SignalModal({ signal, onClose }) {
       fetchedAt.current = Date.now();
       setPriceAge(0);
     } catch { /* keep last known price */ }
+    fetchingRef.current = false;
     setFetching(false);
-  }, [signal.symbol, signal.asset_class, fetching]);
+  }, [signal.symbol, signal.asset_class]);
 
   useEffect(() => {
     fetchPrice();
@@ -175,7 +178,7 @@ function SignalModal({ signal, onClose }) {
       if (fetchedAt.current) setPriceAge(Date.now() - fetchedAt.current);
     }, 1000);
     return () => { clearInterval(iv); clearInterval(ageIv); };
-  }, [signal.symbol]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fetchPrice]);
 
   const dist = distPct(livePrice, signal.entry_price);
   const nearEntry = dist !== null && Math.abs(dist) < 0.1;
