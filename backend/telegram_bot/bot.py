@@ -138,11 +138,20 @@ class TelegramBot:
         if not self._bot:
             return
         direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        # Import lazily to avoid circular dependency at module load
+        from backend.core.engine import _get_zone_buffer_pct
+        buf_pct = _get_zone_buffer_pct(
+            getattr(signal, "asset_class", "forex"), signal.symbol
+        )
+        buf_abs = signal.entry_price * buf_pct
+        zone_lo = _fmt(signal.entry_price - buf_abs)
+        zone_hi = _fmt(signal.entry_price + buf_abs)
         text = (
             f"🔔 *CONFIRMED — AUTO ENTRY REGISTERED*\n\n"
             f"*{signal.symbol}* — {direction}\n"
             f"Strategy: `{signal.strategy}`\n"
             f"Entry zone: `{_fmt(signal.entry_price)}`\n"
+            f"Buffer: `{zone_lo}` – `{zone_hi}` _(±{buf_pct*100:.3f}%)_\n"
             f"SL: `{_fmt(signal.suggested_sl)}`  TP: `{_fmt(signal.suggested_tp)}`\n"
             f"Confidence: `{signal.confidence:.0%}` _(auto-approved)_\n\n"
             f"_SMC:{signal.smc_score:.2f} · ICT:{signal.ict_score:.2f} · IND:{signal.indicator_score:.2f}_"
@@ -262,34 +271,49 @@ class TelegramBot:
         self,
         signal: Signal,
         expires_at,
-        tolerance: float = 0.001,
+        buf_pct: float = 0.0003,
     ) -> None:
         if not self._bot:
             return
-        direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        direction   = _DIR_EMOJI.get(signal.direction, signal.direction)
         expires_str = expires_at.strftime("%H:%M UTC")
-        tol_pct = f"{tolerance * 100:.2f}%"
+        buf_abs  = signal.entry_price * buf_pct
+        zone_lo  = _fmt(signal.entry_price - buf_abs)
+        zone_hi  = _fmt(signal.entry_price + buf_abs)
         text = (
             f"⏳ *WAITING FOR ENTRY*\n\n"
             f"*{signal.symbol}* — {direction}\n"
             f"Strategy: `{signal.strategy}`\n"
             f"Entry zone: `{_fmt(signal.entry_price)}`\n"
+            f"Acceptance band: `{zone_lo}` – `{zone_hi}` _(±{buf_pct*100:.3f}%)_\n"
             f"SL: `{_fmt(signal.suggested_sl)}`  TP: `{_fmt(signal.suggested_tp)}`\n"
             f"Confidence: `{signal.confidence:.0%}`\n"
-            f"_Triggers when price reaches entry ± {tol_pct}_\n"
             f"_Expires at {expires_str}_"
         )
         await self._send(text)
 
-    async def send_entry_cancelled(self, signal: Signal, reason: str) -> None:
+    async def send_entry_cancelled(
+        self,
+        signal: Signal,
+        reason: str,
+        current_price: Optional[float] = None,
+        slippage_pct: Optional[float] = None,
+    ) -> None:
         if not self._bot:
             return
         direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        slip_line = ""
+        if current_price is not None and slippage_pct is not None:
+            slip_line = (
+                f"\nMarket price: `{_fmt(current_price)}`"
+                f"  Drift: `{slippage_pct:.3f}%`"
+            )
         text = (
             f"🚫 *ENTRY CANCELLED*\n\n"
             f"*{signal.symbol}* — {direction}\n"
             f"Reason: `{reason}`\n"
             f"Entry zone was: `{_fmt(signal.entry_price)}`"
+            f"{slip_line}"
         )
         await self._send(text)
 

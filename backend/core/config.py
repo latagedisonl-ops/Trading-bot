@@ -8,7 +8,27 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import List
+from typing import Dict, List
+
+
+def _parse_symbol_overrides() -> Dict[str, float]:
+    """
+    Parse per-symbol buffer overrides from an env var.
+    Format: ZONE_BUFFER_OVERRIDES="USD_JPY:0.0002,BTC/USDT:0.0030,XAU_USD:0.0020"
+    Keys are normalised to upper-case with '/' replaced by '_'.
+    """
+    raw = os.getenv("ZONE_BUFFER_OVERRIDES", "")
+    result: Dict[str, float] = {}
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if ":" not in pair:
+            continue
+        sym, val = pair.split(":", 1)
+        try:
+            result[sym.strip().replace("/", "_").upper()] = float(val.strip())
+        except ValueError:
+            pass
+    return result
 
 
 @dataclass
@@ -86,6 +106,47 @@ class StrategyConfig:
 
 
 @dataclass
+class ZoneBufferConfig:
+    """
+    Universal zone-buffer / tolerance system.
+
+    Buffers are expressed as a *fraction of entry price* so they
+    auto-scale across all assets without manual pip counting:
+
+      0.0003 on EUR/USD  @ 1.0800  →  0.000324  ≈  3.2 pips
+      0.0003 on USD/JPY  @ 150.685 →  0.045     ≈  4.5 JPY-pips
+      0.0020 on BTC/USDT @ 79 177  →  158.35    ≈  $158
+      0.0015 on XAU/USD  @ 2 340   →  3.51      ≈  $3.5
+
+    Two separate thresholds are used:
+      • zone_buffer_pct  – used by the entry-watcher (moderate, ongoing check)
+      • max_slippage_pct – used at registration time only (hard cap / flash-crash guard)
+
+    The registration check is intentionally lenient so that normal H1-candle
+    latency or spread noise never causes a false cancellation.  The watcher
+    check is tighter: it cancels the pending entry only when price has clearly
+    moved past the structural zone.
+    """
+
+    # ── Per-asset-class zone buffers (fraction of entry price) ───────────────
+    forex_pct:     float = float(os.getenv("ZONE_BUFFER_FOREX_PCT",     "0.0003"))
+    crypto_pct:    float = float(os.getenv("ZONE_BUFFER_CRYPTO_PCT",    "0.0020"))
+    equity_pct:    float = float(os.getenv("ZONE_BUFFER_EQUITY_PCT",    "0.0030"))
+    commodity_pct: float = float(os.getenv("ZONE_BUFFER_COMMODITY_PCT", "0.0015"))
+    index_pct:     float = float(os.getenv("ZONE_BUFFER_INDEX_PCT",     "0.0020"))
+
+    # ── Registration-time hard cap ────────────────────────────────────────────
+    # Cancel at registration only if price has moved MORE than this % from the
+    # entry zone.  Protects against news spikes / flash crashes while allowing
+    # normal execution latency and H1-candle drift.
+    max_slippage_pct: float = float(os.getenv("MAX_SLIPPAGE_PCT", "0.0050"))
+
+    # ── Per-symbol overrides ──────────────────────────────────────────────────
+    # ZONE_BUFFER_OVERRIDES="USD_JPY:0.0002,BTC/USDT:0.0030,XAU_USD:0.0020"
+    symbol_overrides: Dict[str, float] = field(default_factory=_parse_symbol_overrides)
+
+
+@dataclass
 class TelegramConfig:
     bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -104,6 +165,7 @@ class AppConfig:
     risk: RiskConfig = field(default_factory=RiskConfig)
     strategy: StrategyConfig = field(default_factory=StrategyConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
+    zone_buffer: ZoneBufferConfig = field(default_factory=ZoneBufferConfig)
 
 
 # Singleton
