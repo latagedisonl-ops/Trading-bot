@@ -150,7 +150,7 @@ engine = create_engine(
     settings.db_url,
     connect_args={"check_same_thread": False} if "sqlite" in settings.db_url else {},
 )
-SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
 
 
 def init_db() -> None:
