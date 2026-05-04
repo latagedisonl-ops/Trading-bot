@@ -4,20 +4,22 @@ import { createWebSocket } from "../utils/api";
 export function useLiveData() {
   const [liveData, setLiveData] = useState(null);
   const [connected, setConnected] = useState(false);
-  const wsRef = useRef(null);
+  const ctrlRef = useRef(null);
 
   useEffect(() => {
-    const ws = createWebSocket(
+    const ctrl = createWebSocket(
       (msg) => {
         setConnected(true);
         setLiveData(msg);
       },
-      () => setConnected(false)
+      () => setConnected(false),
     );
-    wsRef.current = ws;
+    ctrlRef.current = ctrl;
 
     return () => {
-      if (wsRef.current) wsRef.current.close();
+      // Calling close() sets the internal `closed` flag so no reconnect fires
+      // after the component is gone, preventing state-update-on-unmounted errors.
+      ctrlRef.current?.close();
     };
   }, []);
 

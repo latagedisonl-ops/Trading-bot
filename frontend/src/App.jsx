@@ -49,7 +49,7 @@ export default function App() {
             value={openTrades}
             icon={BarChart3}
             color={openTrades > 0 ? "text-blue-400" : "text-gray-400"}
-            sub={`Max: ${status ? "5" : "—"}`}
+            sub={`Max: ${status?.max_open_trades ?? "—"}`}
           />
           <StatCard
             title="Active Signals"

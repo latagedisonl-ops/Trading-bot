@@ -30,17 +30,8 @@ export default function PnLChart() {
         wr: r.win_rate ? Math.round(r.win_rate * 100) : 0,
       })));
     }).catch(() => {
-      // Seed with synthetic data for demo
-      const now = new Date();
-      const demo = Array.from({ length: 20 }, (_, i) => {
-        const d = new Date(now);
-        d.setDate(d.getDate() - (19 - i));
-        return {
-          date: `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`,
-          pnl: (Math.random() - 0.42) * 200,
-        };
-      });
-      setData(demo);
+      // Backend not reachable – show empty state rather than random demo values
+      setData([]);
     });
   }, []);
 

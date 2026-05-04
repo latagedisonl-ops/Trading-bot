@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
 import { X } from "lucide-react";
 import { api } from "../utils/api";
@@ -15,24 +15,26 @@ const badge = (status) => {
 };
 
 export default function TradeTable({ liveData }) {
-  const [trades, setTrades] = useState([]);
-  const [filter, setFilter] = useState("all");
+  const [trades,  setTrades]  = useState([]);
+  const [filter,  setFilter]  = useState("all");
   const [loading, setLoading] = useState(true);
   const [closing, setClosing] = useState(null);
 
-  const load = () => {
+  const load = useCallback(() => {
     const params = filter !== "all" ? { status: filter } : {};
-    api.trades(params).then((t) => { setTrades(t); setLoading(false); });
-  };
+    api.trades(params)
+      .then((t) => { setTrades(t); setLoading(false); })
+      .catch(() => setLoading(false));
+  }, [filter]);
 
-  useEffect(() => { load(); }, [filter]);
+  useEffect(() => { load(); }, [load]);
 
-  // Refresh open trades whenever we get a WS heartbeat
+  // Refresh open-trade row whenever the backend sends a heartbeat
   useEffect(() => {
-    if (liveData?.type === "heartbeat") {
+    if (liveData?.type === "heartbeat" || liveData?.type === "trade_opened" || liveData?.type === "trade_closed") {
       load();
     }
-  }, [liveData]);
+  }, [liveData, load]);
 
   const handleClose = async (id) => {
     setClosing(id);
@@ -64,7 +66,7 @@ export default function TradeTable({ liveData }) {
                   : "bg-dark-700 text-gray-400 hover:bg-dark-600"
               )}
             >
-              {f.replace("_", " ")}
+              {f.replace(/_/g, " ")}
             </button>
           ))}
         </div>
@@ -91,11 +93,11 @@ export default function TradeTable({ liveData }) {
                   <tr key={t.id} className="border-b border-dark-700/50 hover:bg-dark-700/30 transition-colors">
                     <td className="py-2 pr-3 font-semibold text-white">{t.symbol}</td>
                     <td className={clsx("pr-3", t.direction === "long" ? "text-profit" : "text-loss")}>
-                      {t.direction.toUpperCase()}
+                      {t.direction?.toUpperCase()}
                     </td>
                     <td className="pr-3">
                       <span className={clsx("px-1.5 py-0.5 rounded text-[10px]", badge(t.status))}>
-                        {t.status.replace(/_/g, " ")}
+                        {t.status?.replace(/_/g, " ")}
                       </span>
                     </td>
                     <td className="pr-3 text-gray-300">{t.entry_price?.toFixed(5)}</td>

@@ -23,13 +23,51 @@ export const api = {
     request(`/api/price/${encodeURIComponent(symbol)}?asset_class=${assetClass}`),
 };
 
+/**
+ * createWebSocket returns a controller object with a `close()` method.
+ * Internally handles exponential-back-off reconnect, but won't reconnect
+ * after the caller has called close() (prevents leaks on component unmount).
+ */
 export function createWebSocket(onMessage, onError) {
-  const ws = new WebSocket(`${WS_BASE}/ws/live`);
-  ws.onmessage = (e) => {
-    try { onMessage(JSON.parse(e.data)); }
-    catch { /* ignore malformed frames */ }
+  let ws = null;
+  let closed = false;
+  let retryDelay = 3000;
+  let retryTimer = null;
+
+  function connect() {
+    if (closed) return;
+    ws = new WebSocket(`${WS_BASE}/ws/live`);
+
+    ws.onmessage = (e) => {
+      try { onMessage(JSON.parse(e.data)); }
+      catch { /* ignore malformed frames */ }
+    };
+
+    ws.onerror = () => {
+      if (onError) onError();
+    };
+
+    ws.onclose = () => {
+      if (closed) return;
+      if (onError) onError();
+      retryTimer = setTimeout(() => {
+        retryDelay = Math.min(retryDelay * 1.5, 30_000); // cap at 30 s
+        connect();
+      }, retryDelay);
+    };
+
+    ws.onopen = () => {
+      retryDelay = 3000; // reset back-off on successful connect
+    };
+  }
+
+  connect();
+
+  return {
+    close() {
+      closed = true;
+      clearTimeout(retryTimer);
+      if (ws) ws.close();
+    },
   };
-  ws.onerror = onError;
-  ws.onclose = () => setTimeout(() => createWebSocket(onMessage, onError), 3000);
-  return ws;
 }
