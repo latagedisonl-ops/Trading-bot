@@ -656,23 +656,30 @@ async def _ping_binance(testnet: bool = False) -> tuple[bool, str]:
             return False, "unreachable"
 
     try:
-        ts = int(_time.time() * 1000)
-        params = f"timestamp={ts}"
-        sig = hmac.new(
-            secret.encode(), params.encode(), hashlib.sha256
-        ).hexdigest()
-        url = f"{base}/fapi/v2/balance?{params}&signature={sig}"
-        headers = {"X-MBX-APIKEY": api_key}
         async with httpx.AsyncClient(timeout=8) as client:
+            # Sync against Binance server time to avoid -1021 / -2015 from clock drift.
+            try:
+                st = await client.get(f"{base}/fapi/v1/time")
+                server_ts = st.json().get("serverTime", int(_time.time() * 1000))
+            except Exception:
+                server_ts = int(_time.time() * 1000)
+
+            recv_window = 10000
+            params = f"timestamp={server_ts}&recvWindow={recv_window}"
+            sig = hmac.new(
+                secret.encode(), params.encode(), hashlib.sha256
+            ).hexdigest()
+            url = f"{base}/fapi/v2/balance?{params}&signature={sig}"
+            headers = {"X-MBX-APIKEY": api_key}
             r = await client.get(url, headers=headers)
-        if r.status_code == 200:
-            return True, "authenticated"
-        body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-        code = body.get("code", r.status_code)
-        msg  = body.get("msg", r.text[:120])
-        hint = _binance_error_hint(int(code))
-        detail = f"error {code}: {msg}{(' — ' + hint) if hint else ''}"
-        return False, detail
+            if r.status_code == 200:
+                return True, "authenticated"
+            body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+            code = body.get("code", r.status_code)
+            msg  = body.get("msg", r.text[:120])
+            hint = _binance_error_hint(int(code))
+            detail = f"error {code}: {msg}{(' — ' + hint) if hint else ''}"
+            return False, detail
     except Exception as exc:
         return False, str(exc)[:120]
 

@@ -232,10 +232,20 @@ class BinanceBroker(BaseBroker):
         self._exchange = ccxt.binance({
             "apiKey": cfg.binance_api_key,
             "secret": cfg.binance_secret,
-            "options": {"defaultType": "future"},
+            "enableRateLimit": True,
+            "options": {
+                "defaultType": "future",
+                # Auto-correct local clock drift against Binance server time.
+                # This prevents -1021 (timestamp out of range) which can cascade
+                # into -2015 (auth rejected) when drift exceeds recvWindow.
+                "adjustForTimeDifference": True,
+                "recvWindow": 10000,
+            },
         })
+        mode = "TESTNET" if cfg.binance_testnet else "LIVE"
         if cfg.binance_testnet:
             self._exchange.set_sandbox_mode(True)
+        log.info("[BINANCE] Broker initialised — mode=%s key_prefix=%s", mode, cfg.binance_api_key[:8] if cfg.binance_api_key else "MISSING")
 
     async def _run(self, fn):
         """Execute a synchronous CCXT call in the default thread executor."""
