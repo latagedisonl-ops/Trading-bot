@@ -204,12 +204,22 @@ class TelegramBot:
         if not self._bot:
             return
         direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+
+        # Detect known Binance numeric error codes in the reason string and append a hint.
+        hint = ""
+        import re as _re
+        m = _re.search(r'"code"\s*:\s*(-?\d+)', reason)
+        if m:
+            hint_text = _binance_error_hint(int(m.group(1)))
+            if hint_text:
+                hint = f"\n\n💡 _{hint_text}_"
+
         text = (
             f"🔴 *EXECUTION FAILED*\n\n"
             f"*{signal.symbol}* — {direction}\n"
             f"Entry was: `{_fmt(signal.entry_price)}`\n"
-            f"Reason: `{reason}`\n\n"
-            f"_Check broker credentials and account balance._"
+            f"Reason: `{reason}`"
+            f"{hint}"
         )
         await self._send(text)
 
@@ -360,12 +370,12 @@ class TelegramBot:
             lines.append("⚪ OANDA: not configured")
 
         if settings.broker.binance_api_key:
-            ok = await _ping_binance(testnet=settings.broker.binance_testnet)
+            ok, detail = await _ping_binance(testnet=settings.broker.binance_testnet)
             net = "Testnet" if settings.broker.binance_testnet else "Live"
-            lines.append(f"{'✅' if ok else '❌'} Binance ({net}): {'connected' if ok else 'unreachable'}")
+            lines.append(f"{'✅' if ok else '❌'} Binance ({net}): {detail}")
         else:
-            ok = await _ping_binance(testnet=False)
-            lines.append(f"{'✅' if ok else '❌'} Binance public API: {'reachable' if ok else 'unreachable'}")
+            ok, detail = await _ping_binance(testnet=False)
+            lines.append(f"{'✅' if ok else '❌'} Binance public API: {detail}")
 
         if settings.broker.alpaca_api_key:
             ok = await _ping_alpaca(paper=settings.broker.alpaca_paper)
@@ -582,6 +592,21 @@ class TelegramBot:
 # Broker ping helpers (used by /live command)
 # ---------------------------------------------------------------------------
 
+def _binance_error_hint(code: int) -> str:
+    """Return a short, actionable hint for well-known Binance API error codes."""
+    hints = {
+        -2015: (
+            "API key / IP / permissions mismatch. "
+            "Check: (1) BINANCE_TESTNET matches the key's network (testnet keys ≠ mainnet keys), "
+            "(2) key has Futures trading permission enabled in Binance settings, "
+            "(3) server IP is whitelisted on the key (or whitelist is disabled)."
+        ),
+        -2014: "API key format invalid — check for extra spaces or truncation.",
+        -1021: "Timestamp out of sync — server clock may need NTP sync.",
+        -1022: "Signature mismatch — verify BINANCE_SECRET is correct.",
+    }
+    return hints.get(code, "")
+
 async def _ping_oanda() -> bool:
     cfg = settings.broker
     base = (
@@ -600,18 +625,56 @@ async def _ping_oanda() -> bool:
         return False
 
 
-async def _ping_binance(testnet: bool = False) -> bool:
-    url = (
-        "https://testnet.binancefuture.com/fapi/v1/ping"
+async def _ping_binance(testnet: bool = False) -> tuple[bool, str]:
+    """
+    Returns (ok, detail).  Uses an authenticated Futures balance request so
+    that a wrong key, wrong network (testnet vs live), or missing Futures
+    permission is caught here rather than at execution time.
+    """
+    import hashlib
+    import hmac
+    import time as _time
+
+    cfg = settings.broker
+    api_key = cfg.binance_api_key
+    secret  = cfg.binance_secret
+
+    base = (
+        "https://testnet.binancefuture.com"
         if testnet
-        else "https://api.binance.com/api/v3/ping"
+        else "https://fapi.binance.com"
     )
+
+    if not api_key or not secret:
+        # No credentials – fall back to unauthenticated connectivity check
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                r = await client.get(f"{base}/fapi/v1/ping")
+                ok = r.status_code == 200
+                return ok, "reachable" if ok else "unreachable"
+        except Exception:
+            return False, "unreachable"
+
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            r = await client.get(url)
-            return r.status_code == 200
-    except Exception:
-        return False
+        ts = int(_time.time() * 1000)
+        params = f"timestamp={ts}"
+        sig = hmac.new(
+            secret.encode(), params.encode(), hashlib.sha256
+        ).hexdigest()
+        url = f"{base}/fapi/v2/balance?{params}&signature={sig}"
+        headers = {"X-MBX-APIKEY": api_key}
+        async with httpx.AsyncClient(timeout=8) as client:
+            r = await client.get(url, headers=headers)
+        if r.status_code == 200:
+            return True, "authenticated"
+        body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        code = body.get("code", r.status_code)
+        msg  = body.get("msg", r.text[:120])
+        hint = _binance_error_hint(int(code))
+        detail = f"error {code}: {msg}{(' — ' + hint) if hint else ''}"
+        return False, detail
+    except Exception as exc:
+        return False, str(exc)[:120]
 
 
 async def _ping_alpaca(paper: bool = True) -> bool:

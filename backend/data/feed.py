@@ -206,11 +206,9 @@ class DataFeed:
 
     async def _fetch_alpaca(self, symbol: str, timeframe: str, limit: int) -> Optional[pd.DataFrame]:
         cfg = settings.broker
-        base = (
-            "https://data.sandbox.alpaca.markets"
-            if cfg.alpaca_paper
-            else "https://data.alpaca.markets"
-        )
+        # Alpaca market data is always served from data.alpaca.markets regardless
+        # of paper vs live mode (only the brokerage/order endpoint differs).
+        base = "https://data.alpaca.markets"
         tf = _TF_ALPACA.get(timeframe, "1Hour")
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(
@@ -265,11 +263,7 @@ class DataFeed:
 
     async def _ticker_alpaca(self, symbol: str) -> Optional[float]:
         cfg = settings.broker
-        base = (
-            "https://data.sandbox.alpaca.markets"
-            if cfg.alpaca_paper
-            else "https://data.alpaca.markets"
-        )
+        base = "https://data.alpaca.markets"
         async with httpx.AsyncClient(timeout=3) as client:
             r = await client.get(
                 f"{base}/v2/stocks/{symbol}/quotes/latest",
@@ -301,7 +295,11 @@ class DataFeed:
         highs = np.maximum(opens, closes) + spreads * rng.uniform(0.3, 1.0, limit)
         lows  = np.minimum(opens, closes) - spreads * rng.uniform(0.3, 1.0, limit)
 
-        freq = _TF_CCXT.get(timeframe, "1h")
+        _TF_PANDAS = {
+            "M1": "1min", "M5": "5min", "M15": "15min", "M30": "30min",
+            "H1": "1h",   "H4": "4h",   "D1": "1D",     "W1": "1W",
+        }
+        freq = _TF_PANDAS.get(timeframe, "1h")
         index = pd.date_range(end=pd.Timestamp.utcnow(), periods=limit, freq=freq)
 
         return pd.DataFrame({
