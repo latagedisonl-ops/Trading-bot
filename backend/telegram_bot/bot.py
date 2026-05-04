@@ -4,28 +4,30 @@ Telegram Bot Integration
 Sends real-time trading alerts and provides manual override buttons.
 
 Alert types:
-  - ⚡ Potential Signal  – SMC/ICT setup detected, not yet confirmed
-  - 📩 Approval Required – confirmed signal, awaiting Accept/Reject
+  - ⚡ Potential Signal  – SMC/ICT setup detected, awaiting approval
+  - 🔔 Auto Entry        – CONFIRMED signal (≥55%), registered without approval
+  - 📩 Approval Required – high-potential signal (49-54%), awaiting Accept/Reject
   - 🚀 Trade Executed    – order has been placed
+  - 🔴 Execution Failed  – broker/balance error, trade could not be placed
+  - ⚖️  Breakeven Applied – SL moved to entry price after 1R profit
   - ✅/❌ TP/SL Hit       – trade closed with result
   - 📊 Daily Summary     – sent at 23:55 UTC
 
 Approval workflow:
-  Confirmed signals are NOT executed automatically. The bot dispatches an
-  inline-keyboard prompt with [✅ Accept] / [❌ Reject] buttons; only an
-  Accept callback registers the signal with the entry watcher. Rejected or
-  timed-out signals are discarded.
+  CONFIRMED signals (≥55%) are auto-registered into the entry watcher without
+  user approval. Signals with 49-54% confidence request approval via inline
+  keyboard. Signals below 49% send a POTENTIAL notification (5-min cooldown).
 
 Commands:
-  /help         – list all available commands
-  /ping         – liveness check (uptime + mode)
-  /live         – broker connectivity status
+  /help         – list all commands
+  /ping         – liveness check
+  /live         – broker connectivity
   /status       – balance, open trades, daily PnL
-  /trades       – list open trades with close buttons
-  /pending      – re-show prompts for signals awaiting approval
-  /force_trade  – manual override; execute now ignoring indicators
-  /pause        – pause new trade execution
-  /resume       – resume execution
+  /trades       – open positions with close buttons
+  /pending      – signals awaiting approval
+  /force_trade  – manual override
+  /pause        – pause new analysis (loops keep running)
+  /resume       – resume analysis
 """
 
 from __future__ import annotations
@@ -45,10 +47,10 @@ log = logging.getLogger(__name__)
 
 _DIR_EMOJI = {TradeDirection.LONG: "🟢 LONG", TradeDirection.SHORT: "🔴 SHORT"}
 _STATUS_EMOJI = {
-    TradeStatus.CLOSED_TP: "✅ TP HIT",
-    TradeStatus.CLOSED_SL: "❌ SL HIT",
+    TradeStatus.CLOSED_TP:     "✅ TP HIT",
+    TradeStatus.CLOSED_SL:     "❌ SL HIT",
     TradeStatus.CLOSED_MANUAL: "🔧 MANUAL CLOSE",
-    TradeStatus.OPEN: "📂 OPEN",
+    TradeStatus.OPEN:          "📂 OPEN",
 }
 
 _HELP_TEXT = """
@@ -62,8 +64,8 @@ _HELP_TEXT = """
 /force_trade  – override indicators and execute now
                   · `/force_trade` → uses most recent pending signal
                   · `/force_trade EUR_USD` → forces a specific symbol
-/pause        – stop opening new trades
-/resume       – resume trading
+/pause        – pause new trade analysis (engine keeps running)
+/resume       – resume analysis
 /help         – show this message
 """.strip()
 
@@ -116,16 +118,33 @@ class TelegramBot:
     # ------------------------------------------------------------------
 
     async def send_potential_signal(self, signal: Signal) -> None:
-        if not self._bot or signal.signal_type != SignalType.POTENTIAL:
+        if not self._bot:
             return
         direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        emoji = "⚡" if signal.signal_type == SignalType.POTENTIAL else "🔔"
         text = (
-            f"⚡ *POTENTIAL SIGNAL*\n\n"
+            f"{emoji} *POTENTIAL SIGNAL*\n\n"
             f"*{signal.symbol}* — {direction}\n"
             f"Strategy: `{signal.strategy}`\n"
             f"Entry: `{_fmt(signal.entry_price)}`\n"
             f"SL: `{_fmt(signal.suggested_sl)}`  TP: `{_fmt(signal.suggested_tp)}`\n"
             f"Confidence: `{signal.confidence:.0%}`\n\n"
+            f"_SMC:{signal.smc_score:.2f} · ICT:{signal.ict_score:.2f} · IND:{signal.indicator_score:.2f}_"
+        )
+        await self._send(text)
+
+    async def send_auto_entry(self, signal: Signal) -> None:
+        """CONFIRMED signal auto-registered into the entry watcher (≥55% confidence)."""
+        if not self._bot:
+            return
+        direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        text = (
+            f"🔔 *CONFIRMED — AUTO ENTRY REGISTERED*\n\n"
+            f"*{signal.symbol}* — {direction}\n"
+            f"Strategy: `{signal.strategy}`\n"
+            f"Entry zone: `{_fmt(signal.entry_price)}`\n"
+            f"SL: `{_fmt(signal.suggested_sl)}`  TP: `{_fmt(signal.suggested_tp)}`\n"
+            f"Confidence: `{signal.confidence:.0%}` _(auto-approved)_\n\n"
             f"_SMC:{signal.smc_score:.2f} · ICT:{signal.ict_score:.2f} · IND:{signal.indicator_score:.2f}_"
         )
         await self._send(text)
@@ -171,6 +190,33 @@ class TelegramBot:
         )
         await self._send(text, reply_markup=self._close_button(trade.id))
 
+    async def send_execution_failed(self, signal: Signal, reason: str) -> None:
+        """Notify user when a triggered entry fails to place an order."""
+        if not self._bot:
+            return
+        direction = _DIR_EMOJI.get(signal.direction, signal.direction)
+        text = (
+            f"🔴 *EXECUTION FAILED*\n\n"
+            f"*{signal.symbol}* — {direction}\n"
+            f"Entry was: `{_fmt(signal.entry_price)}`\n"
+            f"Reason: `{reason}`\n\n"
+            f"_Check broker credentials and account balance._"
+        )
+        await self._send(text)
+
+    async def send_breakeven_applied(self, trade: Trade) -> None:
+        """Notify user when SL is moved to breakeven after 1R."""
+        if not self._bot:
+            return
+        direction = _DIR_EMOJI.get(trade.direction, trade.direction)
+        text = (
+            f"⚖️ *BREAKEVEN APPLIED*\n\n"
+            f"*{trade.symbol}* — {direction}\n"
+            f"SL moved to entry: `{_fmt(trade.entry_price)}`\n"
+            f"_1R profit reached — position is now risk-free._"
+        )
+        await self._send(text)
+
     async def send_tp_sl_hit(self, trade: Trade) -> None:
         if not self._bot:
             return
@@ -187,10 +233,6 @@ class TelegramBot:
         await self._send(text)
 
     async def send_signal_approval(self, signal: Signal, expires_at) -> None:
-        """
-        Interactive middleware – render the trade card with Accept/Reject
-        inline buttons. Execution is gated on the user's callback response.
-        """
         if not self._bot:
             return
         try:
@@ -204,7 +246,6 @@ class TelegramBot:
             f"📩 *NEW SIGNAL — APPROVAL REQUIRED*\n\n"
             f"*{signal.symbol}* — {direction}\n"
             f"Strategy: `{signal.strategy}`\n"
-            f"Pair: `{signal.symbol}`\n"
             f"Entry: `{_fmt(signal.entry_price)}`\n"
             f"SL: `{_fmt(signal.suggested_sl)}`\n"
             f"TP: `{_fmt(signal.suggested_tp)}`\n"
@@ -217,11 +258,17 @@ class TelegramBot:
         ]])
         await self._send(text, reply_markup=keyboard)
 
-    async def send_pending_entry(self, signal: Signal, expires_at) -> None:
+    async def send_pending_entry(
+        self,
+        signal: Signal,
+        expires_at,
+        tolerance: float = 0.001,
+    ) -> None:
         if not self._bot:
             return
         direction = _DIR_EMOJI.get(signal.direction, signal.direction)
         expires_str = expires_at.strftime("%H:%M UTC")
+        tol_pct = f"{tolerance * 100:.2f}%"
         text = (
             f"⏳ *WAITING FOR ENTRY*\n\n"
             f"*{signal.symbol}* — {direction}\n"
@@ -229,7 +276,7 @@ class TelegramBot:
             f"Entry zone: `{_fmt(signal.entry_price)}`\n"
             f"SL: `{_fmt(signal.suggested_sl)}`  TP: `{_fmt(signal.suggested_tp)}`\n"
             f"Confidence: `{signal.confidence:.0%}`\n"
-            f"_Triggers when price reaches entry ± 0.1%_\n"
+            f"_Triggers when price reaches entry ± {tol_pct}_\n"
             f"_Expires at {expires_str}_"
         )
         await self._send(text)
@@ -266,8 +313,8 @@ class TelegramBot:
 
     async def _cmd_ping(self, update, context) -> None:
         uptime = _fmt_uptime(time.monotonic() - self._start_time)
-        mode = "🟡 PAPER (DRY RUN)" if settings.dry_run else "🔴 LIVE"
-        paused = "⏸ PAUSED" if self._paused else "▶️ RUNNING"
+        mode   = "🟡 PAPER (DRY RUN)" if settings.dry_run else "🔴 LIVE"
+        paused = "⏸ PAUSED" if (self._engine and self._engine._paused) else "▶️ RUNNING"
         text = (
             f"🏓 *Pong!*\n\n"
             f"Mode: `{mode}`\n"
@@ -277,12 +324,10 @@ class TelegramBot:
         await update.message.reply_markdown(text)
 
     async def _cmd_live(self, update, context) -> None:
-        """Check connectivity to each configured broker."""
         await update.message.reply_text("🔍 Checking broker connections…")
 
         lines: list[str] = []
 
-        # OANDA
         if settings.broker.oanda_api_key:
             ok = await _ping_oanda()
             env = settings.broker.oanda_env.capitalize()
@@ -290,17 +335,14 @@ class TelegramBot:
         else:
             lines.append("⚪ OANDA: not configured")
 
-        # Binance
         if settings.broker.binance_api_key:
             ok = await _ping_binance(testnet=settings.broker.binance_testnet)
             net = "Testnet" if settings.broker.binance_testnet else "Live"
             lines.append(f"{'✅' if ok else '❌'} Binance ({net}): {'connected' if ok else 'unreachable'}")
         else:
-            # Public Binance ping (used for crypto OHLCV even without credentials)
             ok = await _ping_binance(testnet=False)
             lines.append(f"{'✅' if ok else '❌'} Binance public API: {'reachable' if ok else 'unreachable'}")
 
-        # Alpaca
         if settings.broker.alpaca_api_key:
             ok = await _ping_alpaca(paper=settings.broker.alpaca_paper)
             env = "Paper" if settings.broker.alpaca_paper else "Live"
@@ -308,7 +350,6 @@ class TelegramBot:
         else:
             lines.append("⚪ Alpaca: not configured")
 
-        # Engine
         engine_ok = self._engine is not None and self._engine._running
         lines.append(f"{'✅' if engine_ok else '❌'} Trading engine: {'running' if engine_ok else 'stopped'}")
 
@@ -320,9 +361,9 @@ class TelegramBot:
             await update.message.reply_text("Engine not initialised.")
             return
         open_trades = self._engine.get_open_trades()
-        daily_pnl = self._engine._daily_pnl
-        paused_str = "⏸ PAUSED" if self._paused else "▶️ RUNNING"
-        uptime = _fmt_uptime(time.monotonic() - self._start_time)
+        daily_pnl   = self._engine._daily_pnl
+        paused_str  = "⏸ PAUSED" if self._engine._paused else "▶️ RUNNING"
+        uptime      = _fmt_uptime(time.monotonic() - self._start_time)
         text = (
             f"📡 *Bot Status*: {paused_str}\n"
             f"Open Trades: `{len(open_trades)}`\n"
@@ -350,16 +391,15 @@ class TelegramBot:
             await update.message.reply_markdown(text, reply_markup=self._close_button(trade.id))
 
     async def _cmd_pause(self, update, context) -> None:
-        self._paused = True
+        # Toggle the _paused flag only – do NOT stop the engine loops
         if self._engine:
-            self._engine._running = False
-        await update.message.reply_text("⏸ Bot paused. No new trades will be opened.")
+            self._engine._paused = True
+        await update.message.reply_text("⏸ Analysis paused. Engine loops still running; no new trades will be opened.")
 
     async def _cmd_resume(self, update, context) -> None:
-        self._paused = False
         if self._engine:
-            self._engine._running = True
-        await update.message.reply_text("▶️ Bot resumed.")
+            self._engine._paused = False
+        await update.message.reply_text("▶️ Analysis resumed.")
 
     async def _cmd_pending(self, update, context) -> None:
         if not self._engine:
@@ -374,11 +414,6 @@ class TelegramBot:
             await self.send_signal_approval(sig, p["expires_at"])
 
     async def _cmd_force_trade(self, update, context) -> None:
-        """
-        /force_trade [symbol]
-        Manual override – bypass indicator confirmation and execute now.
-        With no argument, uses the most recent signal awaiting approval.
-        """
         if not self._engine:
             await update.message.reply_text("Engine not initialised.")
             return
@@ -390,7 +425,7 @@ class TelegramBot:
         if not trade:
             await update.message.reply_text(
                 "⚠️ No candidate signal to force. "
-                "Generate one first or wait for the next analysis cycle."
+                "Wait for the next analysis cycle or check /pending."
             )
             return
         await update.message.reply_markdown(
@@ -403,7 +438,6 @@ class TelegramBot:
         await query.answer()
         data = query.data or ""
 
-        # ------- Close an open trade -------
         if data.startswith("close:"):
             trade_id = data[len("close:"):]
             if self._engine:
@@ -416,7 +450,6 @@ class TelegramBot:
             await query.edit_message_text(f"⚠️ Could not close trade {trade_id[:8]}")
             return
 
-        # ------- Accept a pending signal -------
         if data.startswith("accept:"):
             sig_id = data[len("accept:"):]
             if not self._engine:
@@ -433,7 +466,6 @@ class TelegramBot:
             )
             return
 
-        # ------- Reject a pending signal -------
         if data.startswith("reject:"):
             sig_id = data[len("reject:"):]
             if not self._engine:
@@ -478,7 +510,6 @@ class TelegramBot:
         await self._app.start()
         await self._app.updater.start_polling(drop_pending_updates=True)
 
-        # Notify owner that the bot just came online
         mode = "🟡 PAPER (DRY RUN)" if settings.dry_run else "🔴 LIVE TRADING"
         await self._send(
             f"🤖 *Alpha Bot online*\n\n"
@@ -571,7 +602,7 @@ async def _ping_alpaca(paper: bool = True) -> bool:
             r = await client.get(
                 f"{base}/v2/account",
                 headers={
-                    "APCA-API-KEY-ID": cfg.alpaca_api_key,
+                    "APCA-API-KEY-ID":     cfg.alpaca_api_key,
                     "APCA-API-SECRET-KEY": cfg.alpaca_secret,
                 },
             )

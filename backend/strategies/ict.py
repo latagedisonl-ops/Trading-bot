@@ -74,9 +74,12 @@ class ICTAnalysis:
 # Killzone detection
 # ---------------------------------------------------------------------------
 
+# Hours in UTC. EST = UTC-5, EDT = UTC-4.
+# London Open  02:00-05:00 EST → 07:00-10:00 UTC
+# New York Open 08:00-11:00 EST → 13:00-16:00 UTC
 _KILLZONES = {
     "London Open":   (7, 10),
-    "New York Open": (12, 15),
+    "New York Open": (13, 16),
     "Asian":         (0, 3),
     "London Close":  (15, 17),
 }

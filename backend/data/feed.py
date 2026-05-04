@@ -81,6 +81,25 @@ class DataFeed:
             self._cache_ts[key] = now
         return df
 
+    # Pairs used for SMT divergence (Strategy A): primary → correlated asset
+    _SMT_PAIRS: dict[str, str] = {
+        "EUR_USD": "GBP_USD",
+        "GBP_USD": "EUR_USD",
+        "EUR/USD": "GBP/USD",
+        "GBP/USD": "EUR/USD",
+        "BTC/USDT": "ETH/USDT",
+        "ETH/USDT": "BTC/USDT",
+    }
+
+    async def get_correlated_ohlcv(
+        self, symbol: str, asset_class: str
+    ) -> Optional[pd.DataFrame]:
+        """Return OHLCV for the SMT-correlated asset, or None if none defined."""
+        corr = self._SMT_PAIRS.get(symbol)
+        if corr is None:
+            return None
+        return await self.get_ohlcv(corr, asset_class, settings.strategy.primary_tf, limit=200)
+
     async def get_current_price(self, symbol: str, asset_class: str) -> Optional[float]:
         """Cached price via last OHLCV close – used for normal SL/TP monitoring."""
         df = await self.get_ohlcv(symbol, asset_class, settings.strategy.primary_tf, limit=5)
