@@ -9,14 +9,29 @@ Responsibilities:
   5. Persist trades to DB
   6. Emit Telegram notifications
   7. Enforce daily drawdown kill-switch
+  8. Move SL to breakeven after 1R profit is reached
+
+Confidence thresholds (signal_engine.py drives these):
+  >= 0.55  CONFIRMED  → auto pending entry (no approval needed)
+  >= 0.49  POTENTIAL  → Telegram approval prompt
+  <  0.49  POTENTIAL  → notify only (5-minute cooldown per symbol)
+
+Bugs fixed vs original:
+  1. /pause now toggles _paused flag; loops never die.
+  2. Entry-watcher exceptions escalated to ERROR + Telegram failure alert.
+  3. BinanceBroker CCXT calls are now async (run_in_executor) – no event-loop blocking.
+  4. POTENTIAL signals have a 5-minute per-symbol cooldown (no spam).
+  5. CONFIRMED auto-entry at 0.55+; approval gate lowered to 0.49.
+  6. send_pending_entry now passes actual asset-class tolerance.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from backend.core.config import settings
 from backend.core.broker import get_broker
@@ -26,41 +41,44 @@ from backend.models.trade import (
     TradeStatus, SessionLocal, init_db,
 )
 from backend.risk.manager import RiskManager
-from backend.strategies.signal_engine import SignalEngine
+from backend.strategies.signal_engine import (
+    SignalEngine, _AUTO_ENTRY_THRESHOLD, _APPROVAL_THRESHOLD,
+)
 
 log = logging.getLogger(__name__)
 
-# Entry tolerance per asset class – how close price must be to ideal_entry to trigger
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+# Entry tolerance per asset class – how close price must be to ideal_entry
 _ENTRY_TOLERANCE: dict[str, float] = {
-    "forex":  0.0005,   # 0.05% ≈ 5 pips on EURUSD
-    "crypto": 0.0010,   # 0.10%
-    "equity": 0.0020,   # 0.20%
+    "forex":  0.0005,   # ≈ 5 pips on EURUSD
+    "crypto": 0.0010,
+    "equity": 0.0020,
 }
-_ENTRY_EXPIRY_HOURS = 4   # pending entries expire after this many hours
-
-# Slippage buffer applied to the entry threshold so the trigger fires the
-# moment price *reaches* the zone — not only when it lingers inside it.
-# Expressed as a fraction of the asset-class tolerance.
-_SLIPPAGE_BUFFER_FRAC = 0.5
-
-# Approval window – confirmed signals that aren't accepted/rejected within
-# this many minutes are silently dropped.
-_APPROVAL_TIMEOUT_MIN = 30
+_ENTRY_EXPIRY_HOURS    = 4
+_SLIPPAGE_BUFFER_FRAC  = 0.5
+_APPROVAL_TIMEOUT_MIN  = 30
+_SIGNAL_COOLDOWN_SECS  = 300   # 5-minute re-notification cooldown per symbol
 
 
 class TradingEngine:
     def __init__(self):
         self._running = False
-        self._feed = DataFeed()
+        self._paused  = False              # pause flag – loops keep running
+        self._feed    = DataFeed()
         self._signal_engine = SignalEngine()
-        self._risk = RiskManager()
-        self._telegram = None             # injected after bot init
-        self._broadcast: Optional[Callable] = None  # WebSocket broadcast callback
+        self._risk    = RiskManager()
+        self._telegram = None
+        self._broadcast: Optional[Callable] = None
         self._daily_pnl: float = 0.0
-        self._open_trades: Dict[str, Trade] = {}
-        self._pending_entries: Dict[str, dict] = {}  # signal_id → pending entry info
-        self._pending_approvals: Dict[str, dict] = {}  # signal_id → awaiting user accept/reject
-        self._live_prices: Dict[str, float] = {}     # symbol → latest polled price
+        self._open_trades:     Dict[str, Trade] = {}
+        self._pending_entries:   Dict[str, dict] = {}
+        self._pending_approvals: Dict[str, dict] = {}
+        self._live_prices: Dict[str, float] = {}
+        self._last_signal_notified: Dict[str, float] = {}   # symbol → monotonic time
+        self._breakeven_applied: Set[str] = set()            # trade_id set
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -93,7 +111,8 @@ class TradingEngine:
     async def _main_loop(self) -> None:
         while self._running:
             try:
-                await self._scan_all_symbols()
+                if not self._paused:
+                    await self._scan_all_symbols()
             except Exception as exc:
                 log.exception("Error in main loop: %s", exc)
             await asyncio.sleep(60)
@@ -119,45 +138,68 @@ class TradingEngine:
             return
         if len(self._open_trades) >= settings.risk.max_open_trades:
             return
-        # Skip symbols already waiting for entry or pending user approval
         if any(p["signal"].symbol == symbol for p in self._pending_entries.values()):
             return
         if any(p["signal"].symbol == symbol for p in self._pending_approvals.values()):
             return
 
         try:
+            # --- Primary timeframe (H1) ---
             ohlcv = await self._feed.get_ohlcv(
                 symbol, asset_class, settings.strategy.primary_tf, limit=200
             )
             if ohlcv is None or len(ohlcv) < 50:
                 return
 
-            signal = await self._signal_engine.analyse(ohlcv, symbol, asset_class)
+            # --- Higher timeframe (H4) for structural bias ---
+            ohlcv_htf = await self._feed.get_ohlcv(symbol, asset_class, "H4", limit=200)
+
+            # --- Lower timeframe (M5) for entry precision ---
+            ohlcv_ltf = await self._feed.get_ohlcv(symbol, asset_class, "M5", limit=200)
+
+            # --- Correlated asset for Strategy A (SMT divergence) ---
+            ohlcv_corr = await self._feed.get_correlated_ohlcv(symbol, asset_class)
+
+            signal = await self._signal_engine.analyse(
+                ohlcv, symbol, asset_class,
+                ohlcv_htf=ohlcv_htf,
+                ohlcv_ltf=ohlcv_ltf,
+                ohlcv_corr=ohlcv_corr,
+            )
             if signal is None:
                 return
 
             self._persist_signal(signal)
             await self._maybe_broadcast("signal", _signal_dict(signal))
 
-            if self._telegram:
-                await self._telegram.send_potential_signal(signal)
+            if signal.confidence >= _AUTO_ENTRY_THRESHOLD:
+                # CONFIRMED → auto pending entry, no approval needed
+                if self._telegram:
+                    await self._telegram.send_auto_entry(signal)
+                await self._register_pending_entry(signal, asset_class)
 
-            if signal.signal_type == SignalType.CONFIRMED and signal.confidence >= 0.6:
+            elif signal.confidence >= _APPROVAL_THRESHOLD:
+                # High potential → request Telegram approval
+                if self._telegram:
+                    await self._telegram.send_potential_signal(signal)
                 await self._request_approval(signal, asset_class)
+
+            else:
+                # Low potential → notify with cooldown to prevent spam
+                last = self._last_signal_notified.get(symbol, 0.0)
+                if time.monotonic() - last >= _SIGNAL_COOLDOWN_SECS:
+                    if self._telegram:
+                        await self._telegram.send_potential_signal(signal)
+                    self._last_signal_notified[symbol] = time.monotonic()
 
         except Exception as exc:
             log.exception("Error analysing %s: %s", symbol, exc)
 
     # ------------------------------------------------------------------
-    # Telegram approval middleware – Accept / Reject before execution
+    # Telegram approval middleware
     # ------------------------------------------------------------------
 
     async def _request_approval(self, signal: Signal, asset_class: str) -> None:
-        """
-        Hold a confirmed signal in `_pending_approvals` and dispatch a Telegram
-        prompt with [✅ Accept] / [❌ Reject] inline buttons. No order is
-        registered until the user explicitly accepts.
-        """
         expires_at = datetime.now(timezone.utc) + timedelta(minutes=_APPROVAL_TIMEOUT_MIN)
         self._pending_approvals[signal.id] = {
             "signal": signal,
@@ -173,16 +215,15 @@ class TradingEngine:
             await self._telegram.send_signal_approval(signal, expires_at)
 
     async def accept_signal(self, signal_id: str) -> Optional[Signal]:
-        """User pressed ✅ Accept – move the signal to the entry watcher."""
         pending = self._pending_approvals.pop(signal_id, None)
         if not pending:
             return None
         signal: Signal = pending["signal"]
+        self._last_signal_notified.pop(signal.symbol, None)  # reset cooldown
         await self._register_pending_entry(signal, pending["asset_class"])
         return signal
 
     async def reject_signal(self, signal_id: str) -> Optional[Signal]:
-        """User pressed ❌ Reject – discard the signal."""
         pending = self._pending_approvals.pop(signal_id, None)
         if not pending:
             return None
@@ -199,10 +240,7 @@ class TradingEngine:
             if now > pending["expires_at"]:
                 signal: Signal = pending["signal"]
                 self._pending_approvals.pop(sig_id, None)
-                log.info(
-                    "Approval expired (no Accept/Reject): %s %s",
-                    signal.symbol, sig_id[:8],
-                )
+                log.info("Approval expired: %s %s", signal.symbol, sig_id[:8])
                 if self._telegram:
                     await self._telegram.send_entry_cancelled(
                         signal, reason="approval timed out"
@@ -228,26 +266,17 @@ class TradingEngine:
             tolerance * 100, expires_at.strftime("%H:%M UTC"),
         )
         if self._telegram:
-            await self._telegram.send_pending_entry(signal, expires_at)
+            await self._telegram.send_pending_entry(signal, expires_at, tolerance)
 
     # ------------------------------------------------------------------
-    # Entry-level watcher (3-second cadence, fast price polling)
+    # Entry-level watcher (3-second cadence)
     # ------------------------------------------------------------------
 
     async def _entry_watcher(self) -> None:
-        """
-        Polls live price every 3 s per pending entry and:
-          - Fires execution the moment price *crosses* the entry threshold
-            (asymmetric trigger with a slippage buffer so fast moves through
-            the zone aren't missed between polls).
-          - Cancels the entry if the structure level is violated (price moves
-            too far through the OB in the wrong direction).
-          - Discards entries that reach their 4-hour expiry.
-          - Sweeps approval prompts that timed out.
-        """
         while self._running:
             await asyncio.sleep(3)
             await self._purge_expired_approvals()
+
             for sig_id, pending in list(self._pending_entries.items()):
                 if datetime.now(timezone.utc) > pending["expires_at"]:
                     log.info(
@@ -255,6 +284,10 @@ class TradingEngine:
                         pending["signal"].symbol, sig_id[:8],
                     )
                     self._pending_entries.pop(sig_id, None)
+                    if self._telegram:
+                        await self._telegram.send_entry_cancelled(
+                            pending["signal"], reason="entry window expired (4h)"
+                        )
                     continue
 
                 signal: Signal = pending["signal"]
@@ -267,23 +300,16 @@ class TradingEngine:
                     self._live_prices[signal.symbol] = price
 
                     entry = signal.entry_price
-                    tol = pending["tolerance"]
+                    tol   = pending["tolerance"]
                     is_long = signal.direction == TradeDirection.LONG
                     last_price = pending.get("last_price")
                     pending["last_price"] = price
 
-                    # --- Structure-violation guard ---
-                    # For a LONG we expect price to fall to the OB; if it falls
-                    # *well below* the OB the zone is broken → cancel the entry.
-                    # For a SHORT we expect price to rise to the OB; if it spikes
-                    # *well above* it → cancel.
-                    violation_buffer = tol * 5  # 5× tolerance = hard invalidation
+                    # Structure-violation guard
+                    violation_buffer = tol * 5
                     if is_long and price < entry * (1 - violation_buffer):
                         self._pending_entries.pop(sig_id, None)
-                        log.info(
-                            "Entry cancelled (OB violated – long): %s  price=%.5f  ob=%.5f",
-                            signal.symbol, price, entry,
-                        )
+                        log.info("Entry cancelled (OB violated – long): %s  price=%.5f", signal.symbol, price)
                         if self._telegram:
                             await self._telegram.send_entry_cancelled(
                                 signal, reason="OB violated – price closed below zone"
@@ -292,48 +318,32 @@ class TradingEngine:
 
                     if not is_long and price > entry * (1 + violation_buffer):
                         self._pending_entries.pop(sig_id, None)
-                        log.info(
-                            "Entry cancelled (OB violated – short): %s  price=%.5f  ob=%.5f",
-                            signal.symbol, price, entry,
-                        )
+                        log.info("Entry cancelled (OB violated – short): %s  price=%.5f", signal.symbol, price)
                         if self._telegram:
                             await self._telegram.send_entry_cancelled(
                                 signal, reason="OB violated – price closed above zone"
                             )
                         continue
 
-                    # --- Entry trigger (crossover + slippage buffer) ---
-                    # LONG:  fire the moment price has fallen *to or below*
-                    #        entry × (1 + buffer). The buffer absorbs slippage
-                    #        and guarantees a fill if price spikes through the
-                    #        zone between polls.
-                    # SHORT: fire when price has risen *to or above*
-                    #        entry × (1 - buffer).
+                    # Entry trigger with slippage buffer
                     slippage = tol * _SLIPPAGE_BUFFER_FRAC
                     if is_long:
                         threshold = entry * (1 + slippage)
                         triggered = price <= threshold
-                        # Crossover: previous tick was above the threshold and
-                        # this tick is at/below it → confirmed cross.
-                        crossed = (
-                            last_price is not None
-                            and last_price > threshold
-                            and price <= threshold
-                        )
+                        crossed   = (last_price is not None
+                                     and last_price > threshold
+                                     and price <= threshold)
                     else:
                         threshold = entry * (1 - slippage)
                         triggered = price >= threshold
-                        crossed = (
-                            last_price is not None
-                            and last_price < threshold
-                            and price >= threshold
-                        )
+                        crossed   = (last_price is not None
+                                     and last_price < threshold
+                                     and price >= threshold)
 
                     if triggered or crossed:
                         log.info(
-                            "Entry triggered: %s %s  price=%.5f  target=%.5f  thr=%.5f  cross=%s",
-                            signal.direction, signal.symbol, price, entry,
-                            threshold, crossed,
+                            "Entry triggered: %s %s  price=%.5f  target=%.5f  cross=%s",
+                            signal.direction, signal.symbol, price, entry, crossed,
                         )
                         self._pending_entries.pop(sig_id, None)
 
@@ -342,10 +352,18 @@ class TradingEngine:
                             and len(self._open_trades) < settings.risk.max_open_trades
                         ):
                             signal.entry_price = round(price, 6)
-                            await self._execute_trade(signal, pending["asset_class"])
+                            trade = await self._execute_trade(signal, pending["asset_class"])
+                            if trade is None:
+                                # Execution failed – already notified inside _execute_trade
+                                pass
 
                 except Exception as exc:
-                    log.debug("Entry watcher error [%s]: %s", signal.symbol, exc)
+                    # Elevated to ERROR so it appears in production logs
+                    log.error("Entry watcher error [%s]: %s", signal.symbol, exc, exc_info=True)
+                    if self._telegram:
+                        await self._telegram.send_execution_failed(
+                            signal, f"Watcher error: {exc}"
+                        )
 
     # ------------------------------------------------------------------
     # Trade execution
@@ -353,7 +371,13 @@ class TradingEngine:
 
     async def _execute_trade(self, signal: Signal, asset_class: str) -> Optional[Trade]:
         broker = get_broker(asset_class)
-        balance = await broker.get_balance()
+        try:
+            balance = await broker.get_balance()
+        except Exception as exc:
+            log.error("Broker get_balance failed for %s: %s", signal.symbol, exc)
+            if self._telegram:
+                await self._telegram.send_execution_failed(signal, f"Balance fetch failed: {exc}")
+            return None
 
         position_size, risk_amount = self._risk.calculate_position(
             balance=balance,
@@ -364,16 +388,26 @@ class TradingEngine:
         )
         if position_size <= 0:
             log.warning("Position size zero for %s – skipping", signal.symbol)
+            if self._telegram:
+                await self._telegram.send_execution_failed(
+                    signal, "Position size calculated as zero (check balance / SL distance)"
+                )
             return None
 
-        order = await broker.place_order(
-            symbol=signal.symbol,
-            direction=signal.direction,
-            size=position_size,
-            entry_price=signal.entry_price,
-            stop_loss=signal.suggested_sl,
-            take_profit=signal.suggested_tp,
-        )
+        try:
+            order = await broker.place_order(
+                symbol=signal.symbol,
+                direction=signal.direction,
+                size=position_size,
+                entry_price=signal.entry_price,
+                stop_loss=signal.suggested_sl,
+                take_profit=signal.suggested_tp,
+            )
+        except Exception as exc:
+            log.error("Broker place_order failed for %s: %s", signal.symbol, exc)
+            if self._telegram:
+                await self._telegram.send_execution_failed(signal, f"Order rejected: {exc}")
+            return None
 
         rr = self._risk.calc_rr(signal.entry_price, signal.suggested_sl, signal.suggested_tp)
 
@@ -409,15 +443,12 @@ class TradingEngine:
         return trade
 
     # ------------------------------------------------------------------
-    # Open-trade monitor (checks SL/TP in dry-run mode every 10 s)
+    # Open-trade monitor – SL/TP check (dry-run) + breakeven
     # ------------------------------------------------------------------
 
     async def _monitor_open_trades(self) -> None:
         while self._running:
             await asyncio.sleep(10)
-            if not settings.dry_run:
-                continue  # broker handles SL/TP in live mode
-
             for trade in list(self._open_trades.values()):
                 try:
                     price = await self._feed.get_current_price(
@@ -426,9 +457,53 @@ class TradingEngine:
                     )
                     if price is None:
                         continue
-                    await self._check_exit(trade, price)
+
+                    # Move SL to breakeven after 1R profit in all modes
+                    await self._maybe_apply_breakeven(trade, price)
+
+                    if settings.dry_run:
+                        await self._check_exit(trade, price)
+
                 except Exception as exc:
                     log.debug("Monitor error for %s: %s", trade.symbol, exc)
+
+    async def _maybe_apply_breakeven(self, trade: Trade, price: float) -> None:
+        if trade.id in self._breakeven_applied:
+            return
+        sl_dist = abs(trade.entry_price - trade.stop_loss)
+        if sl_dist == 0:
+            return
+
+        reached_1r = False
+        if trade.direction == TradeDirection.LONG:
+            reached_1r = price >= trade.entry_price + sl_dist
+        else:
+            reached_1r = price <= trade.entry_price - sl_dist
+
+        if not reached_1r:
+            return
+
+        old_sl = trade.stop_loss
+        trade.stop_loss = trade.entry_price   # breakeven
+        self._breakeven_applied.add(trade.id)
+        self._update_trade(trade)
+        log.info(
+            "Breakeven applied: %s %s  SL %.5f → %.5f (entry)",
+            trade.direction, trade.symbol, old_sl, trade.entry_price,
+        )
+
+        # In live mode, update the broker too
+        if not settings.dry_run and trade.broker_order_id:
+            try:
+                broker = get_broker(trade.asset_class)
+                await broker.modify_stop_loss(
+                    trade.broker_order_id, trade.symbol, trade.entry_price
+                )
+            except Exception as exc:
+                log.error("Failed to update broker SL to breakeven for %s: %s", trade.symbol, exc)
+
+        if self._telegram:
+            await self._telegram.send_breakeven_applied(trade)
 
     async def _check_exit(self, trade: Trade, current_price: float) -> None:
         hit_tp = hit_sl = False
@@ -456,6 +531,7 @@ class TradingEngine:
 
         self._update_trade(trade)
         self._open_trades.pop(trade.id, None)
+        self._breakeven_applied.discard(trade.id)
 
         log.info(
             "Trade closed (%s): %s %s  pnl=%.4f (%.2f%%)",
@@ -470,8 +546,6 @@ class TradingEngine:
     # ------------------------------------------------------------------
 
     def _is_daily_dd_breached(self) -> bool:
-        # _daily_pnl is negative when losing; check absolute loss exceeds threshold
-        # (threshold is capped at 5% of a notional $10k account when no balance known)
         threshold = 10_000 * settings.risk.max_daily_drawdown_pct / 100
         return self._daily_pnl < -threshold
 
@@ -480,16 +554,6 @@ class TradingEngine:
     # ------------------------------------------------------------------
 
     async def force_trade(self, symbol: Optional[str] = None) -> Optional[Trade]:
-        """
-        Manual override – immediately execute a trade, ignoring the entry
-        watcher and approval middleware.
-
-        Resolution order:
-          1. If a `symbol` is given, look for a pending approval or pending
-             entry on that symbol and execute it at the current market price.
-          2. If no symbol is given, execute the most recent pending approval.
-          3. Otherwise return None.
-        """
         if self._is_daily_dd_breached():
             log.warning("force_trade: daily drawdown breached – refusing")
             return None
@@ -500,8 +564,6 @@ class TradingEngine:
         signal: Optional[Signal] = None
         asset_class: Optional[str] = None
 
-        # 1) Pending approvals (preferred – the user is overriding the prompt).
-        #    Iterate newest-first so a bare `/force_trade` picks the latest.
         for sig_id, pending in reversed(list(self._pending_approvals.items())):
             sig: Signal = pending["signal"]
             if symbol is None or sig.symbol == symbol:
@@ -509,7 +571,6 @@ class TradingEngine:
                 signal, asset_class = sig, pending["asset_class"]
                 break
 
-        # 2) Pending entries (skip the watcher)
         if signal is None:
             for sig_id, pending in reversed(list(self._pending_entries.items())):
                 sig = pending["signal"]
@@ -522,7 +583,6 @@ class TradingEngine:
             log.info("force_trade: no candidate signal found (symbol=%s)", symbol)
             return None
 
-        # Re-price at the live market so the fill reflects reality
         live = await self._feed.get_price_now(signal.symbol, asset_class)
         if live:
             signal.entry_price = round(live, 6)
@@ -551,6 +611,7 @@ class TradingEngine:
 
         self._update_trade(trade)
         self._open_trades.pop(trade_id, None)
+        self._breakeven_applied.discard(trade_id)
 
         if self._telegram:
             await self._telegram.send_trade_executed(trade)
@@ -561,14 +622,12 @@ class TradingEngine:
         return list(self._open_trades.values())
 
     def get_pending_entries(self) -> List[tuple]:
-        return list(self._pending_entries.items())  # [(signal_id, pending_dict), ...]
+        return list(self._pending_entries.items())
 
     async def get_live_price(self, symbol: str, asset_class: str) -> Optional[float]:
-        """Fetch the current market price for a symbol on demand."""
         return await self._feed.get_price_now(symbol, asset_class)
 
     def get_live_prices(self) -> Dict[str, float]:
-        """Return the latest prices polled by the entry watcher."""
         return dict(self._live_prices)
 
     # ------------------------------------------------------------------

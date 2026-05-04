@@ -54,6 +54,8 @@ class IndicatorResult:
     ema_20: float
     ema_50: float
     ema_200: float
+    sma_50: float
+    sma_200: float
     volume_profile: Optional[VolumeProfile]
     trend: str          # "uptrend" | "downtrend" | "sideways"
     score: float        # 0-1 confirmation score
@@ -189,6 +191,12 @@ def calc_ema_series(closes: np.ndarray, period: int) -> float:
     return float(_ema(closes, period)[-1])
 
 
+def calc_sma(closes: np.ndarray, period: int) -> float:
+    if len(closes) < period:
+        return float(np.mean(closes))
+    return float(np.mean(closes[-period:]))
+
+
 # ---------------------------------------------------------------------------
 # Volume Profile
 # ---------------------------------------------------------------------------
@@ -256,6 +264,8 @@ def analyse_indicators(df: pd.DataFrame, config=None) -> IndicatorResult:
     ema20 = calc_ema_series(closes, 20)
     ema50 = calc_ema_series(closes, 50)
     ema200 = calc_ema_series(closes, 200)
+    sma50 = calc_sma(closes, 50)
+    sma200 = calc_sma(closes, 200)
 
     current = float(closes[-1])
     if current > ema20 > ema50:
@@ -293,6 +303,8 @@ def analyse_indicators(df: pd.DataFrame, config=None) -> IndicatorResult:
         ema_20=round(ema20, 5),
         ema_50=round(ema50, 5),
         ema_200=round(ema200, 5),
+        sma_50=round(sma50, 5),
+        sma_200=round(sma200, 5),
         volume_profile=vp,
         trend=trend,
         score=round(score, 3),

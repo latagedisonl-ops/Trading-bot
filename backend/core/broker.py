@@ -5,17 +5,19 @@ Each broker class exposes a common interface:
   - get_balance() -> float
   - place_order(symbol, direction, size, sl, tp) -> dict
   - close_order(order_id) -> dict
+  - modify_stop_loss(order_id, symbol, new_sl) -> dict
   - get_open_positions() -> list[dict]
 
 Supported brokers:
   - OandaBroker  (Forex via REST v20)
-  - BinanceBroker (Crypto via CCXT)
+  - BinanceBroker (Crypto via CCXT – all calls run in executor to avoid blocking)
   - AlpacaBroker  (Equities via Alpaca REST)
   - DryRunBroker  (in-memory simulation for testing)
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from abc import ABC, abstractmethod
@@ -52,6 +54,11 @@ class BaseBroker(ABC):
 
     @abstractmethod
     async def close_order(self, order_id: str, symbol: str) -> Dict[str, Any]: ...
+
+    @abstractmethod
+    async def modify_stop_loss(
+        self, order_id: str, symbol: str, new_sl: float
+    ) -> Dict[str, Any]: ...
 
     @abstractmethod
     async def get_open_positions(self) -> List[Dict[str, Any]]: ...
@@ -103,6 +110,14 @@ class DryRunBroker(BaseBroker):
             pos["status"] = "closed"
         return pos or {}
 
+    async def modify_stop_loss(self, order_id: str, symbol: str, new_sl: float) -> Dict[str, Any]:
+        pos = self._positions.get(order_id)
+        if pos:
+            old_sl = pos.get("stop_loss")
+            pos["stop_loss"] = new_sl
+            log.info("[DRY RUN] SL updated %s: %.5f → %.5f", symbol, old_sl, new_sl)
+        return pos or {}
+
     async def get_open_positions(self) -> List[Dict[str, Any]]:
         return list(self._positions.values())
 
@@ -114,7 +129,7 @@ class DryRunBroker(BaseBroker):
 class OandaBroker(BaseBroker):
     name = "oanda"
 
-    _BASE_LIVE = "https://api-fxtrade.oanda.com/v3"
+    _BASE_LIVE     = "https://api-fxtrade.oanda.com/v3"
     _BASE_PRACTICE = "https://api-fxpractice.oanda.com/v3"
 
     def __init__(self):
@@ -127,7 +142,7 @@ class OandaBroker(BaseBroker):
         }
 
     async def get_balance(self) -> float:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(
                 f"{self._base}/accounts/{self._account_id}/summary",
                 headers=self._headers,
@@ -150,13 +165,13 @@ class OandaBroker(BaseBroker):
                 "type": "MARKET",
                 "instrument": symbol,
                 "units": str(int(units)),
-                "stopLossOnFill": {"price": f"{stop_loss:.5f}"},
+                "stopLossOnFill":   {"price": f"{stop_loss:.5f}"},
                 "takeProfitOnFill": {"price": f"{take_profit:.5f}"},
                 "timeInForce": "FOK",
                 "positionFill": "DEFAULT",
             }
         }
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             r = await client.post(
                 f"{self._base}/accounts/{self._account_id}/orders",
                 headers=self._headers,
@@ -169,7 +184,7 @@ class OandaBroker(BaseBroker):
             return {"order_id": order_id, "raw": data}
 
     async def close_order(self, order_id: str, symbol: str) -> Dict[str, Any]:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             r = await client.put(
                 f"{self._base}/accounts/{self._account_id}/positions/{symbol}/close",
                 headers=self._headers,
@@ -178,8 +193,20 @@ class OandaBroker(BaseBroker):
             r.raise_for_status()
             return r.json()
 
+    async def modify_stop_loss(self, order_id: str, symbol: str, new_sl: float) -> Dict[str, Any]:
+        body = {"stopLoss": {"price": f"{new_sl:.5f}", "timeInForce": "GTC"}}
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.put(
+                f"{self._base}/accounts/{self._account_id}/trades/{order_id}/orders",
+                headers=self._headers,
+                json=body,
+            )
+            r.raise_for_status()
+            log.info("[OANDA] SL updated trade %s to %.5f", order_id, new_sl)
+            return r.json()
+
     async def get_open_positions(self) -> List[Dict[str, Any]]:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(
                 f"{self._base}/accounts/{self._account_id}/openPositions",
                 headers=self._headers,
@@ -189,7 +216,7 @@ class OandaBroker(BaseBroker):
 
 
 # ---------------------------------------------------------------------------
-# Binance broker (Crypto via CCXT)
+# Binance broker (Crypto via CCXT) – all sync calls run in executor
 # ---------------------------------------------------------------------------
 
 class BinanceBroker(BaseBroker):
@@ -210,8 +237,13 @@ class BinanceBroker(BaseBroker):
         if cfg.binance_testnet:
             self._exchange.set_sandbox_mode(True)
 
+    async def _run(self, fn):
+        """Execute a synchronous CCXT call in the default thread executor."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, fn)
+
     async def get_balance(self) -> float:
-        balance = self._exchange.fetch_balance()
+        balance = await self._run(self._exchange.fetch_balance)
         return float(balance.get("USDT", {}).get("free", 0))
 
     async def place_order(
@@ -224,18 +256,43 @@ class BinanceBroker(BaseBroker):
         take_profit: float,
     ) -> Dict[str, Any]:
         side = "buy" if direction == "long" else "sell"
-        order = self._exchange.create_order(symbol, "market", side, size)
         sl_side = "sell" if direction == "long" else "buy"
-        self._exchange.create_order(symbol, "stop_market", sl_side, size, None, {"stopPrice": stop_loss})
-        self._exchange.create_order(symbol, "take_profit_market", sl_side, size, None, {"stopPrice": take_profit})
+
+        order = await self._run(
+            lambda: self._exchange.create_order(symbol, "market", side, size)
+        )
+        await self._run(
+            lambda: self._exchange.create_order(
+                symbol, "stop_market", sl_side, size, None, {"stopPrice": stop_loss}
+            )
+        )
+        await self._run(
+            lambda: self._exchange.create_order(
+                symbol, "take_profit_market", sl_side, size, None, {"stopPrice": take_profit}
+            )
+        )
         log.info("[BINANCE] Order placed %s %s size=%s", direction, symbol, size)
         return {"order_id": order["id"], "raw": order}
 
     async def close_order(self, order_id: str, symbol: str) -> Dict[str, Any]:
-        return self._exchange.cancel_order(order_id, symbol)
+        return await self._run(lambda: self._exchange.cancel_order(order_id, symbol))
+
+    async def modify_stop_loss(self, order_id: str, symbol: str, new_sl: float) -> Dict[str, Any]:
+        # Cancel old SL order, create a new one at the breakeven price
+        try:
+            await self._run(lambda: self._exchange.cancel_order(order_id, symbol))
+        except Exception as exc:
+            log.warning("[BINANCE] Could not cancel old SL order %s: %s", order_id, exc)
+        new_order = await self._run(
+            lambda: self._exchange.create_order(
+                symbol, "stop_market", "sell", 0, None, {"stopPrice": new_sl, "closePosition": True}
+            )
+        )
+        log.info("[BINANCE] New SL order placed @ %.5f for %s", new_sl, symbol)
+        return {"order_id": new_order.get("id"), "raw": new_order}
 
     async def get_open_positions(self) -> List[Dict[str, Any]]:
-        return self._exchange.fetch_positions()
+        return await self._run(self._exchange.fetch_positions)
 
 
 # ---------------------------------------------------------------------------
@@ -246,19 +303,18 @@ class AlpacaBroker(BaseBroker):
     name = "alpaca"
 
     _BASE_PAPER = "https://paper-api.alpaca.markets"
-    _BASE_LIVE = "https://api.alpaca.markets"
+    _BASE_LIVE  = "https://api.alpaca.markets"
 
     def __init__(self):
         cfg = settings.broker
-        base = self._BASE_PAPER if cfg.alpaca_paper else self._BASE_LIVE
-        self._base = base
+        self._base = self._BASE_PAPER if cfg.alpaca_paper else self._BASE_LIVE
         self._headers = {
-            "APCA-API-KEY-ID": cfg.alpaca_api_key,
+            "APCA-API-KEY-ID":     cfg.alpaca_api_key,
             "APCA-API-SECRET-KEY": cfg.alpaca_secret,
         }
 
     async def get_balance(self) -> float:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(f"{self._base}/v2/account", headers=self._headers)
             r.raise_for_status()
             return float(r.json()["portfolio_value"])
@@ -280,10 +336,10 @@ class AlpacaBroker(BaseBroker):
             "type": "market",
             "time_in_force": "day",
             "order_class": "bracket",
-            "stop_loss": {"stop_price": str(round(stop_loss, 2))},
+            "stop_loss":   {"stop_price":  str(round(stop_loss, 2))},
             "take_profit": {"limit_price": str(round(take_profit, 2))},
         }
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             r = await client.post(f"{self._base}/v2/orders", headers=self._headers, json=body)
             r.raise_for_status()
             data = r.json()
@@ -291,13 +347,23 @@ class AlpacaBroker(BaseBroker):
             return {"order_id": data["id"], "raw": data}
 
     async def close_order(self, order_id: str, symbol: str) -> Dict[str, Any]:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             r = await client.delete(f"{self._base}/v2/orders/{order_id}", headers=self._headers)
             r.raise_for_status()
             return {"closed": True}
 
+    async def modify_stop_loss(self, order_id: str, symbol: str, new_sl: float) -> Dict[str, Any]:
+        body = {"stop_price": str(round(new_sl, 5))}
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.patch(
+                f"{self._base}/v2/orders/{order_id}", headers=self._headers, json=body
+            )
+            r.raise_for_status()
+            log.info("[ALPACA] SL updated order %s to %.5f", order_id, new_sl)
+            return r.json()
+
     async def get_open_positions(self) -> List[Dict[str, Any]]:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(f"{self._base}/v2/positions", headers=self._headers)
             r.raise_for_status()
             return r.json()
